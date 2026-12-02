@@ -1,3 +1,4 @@
+import Logger from "@pkcprotocol/pkc-logger";
 import { describe, expect, it } from "vitest";
 import wordfilterChallenge, {
   description,
@@ -16,6 +17,8 @@ import type {
   CommunityChallengeSetting,
   GetChallengeArgsInput
 } from "../src/types.js";
+
+const log = Logger({ namespace: "wordfilter-challenge:test" });
 
 const DEFAULT_RULES: WordfilterRule[] = [
   { src: "cloud", dst: "butt" },
@@ -112,12 +115,12 @@ const runChallenge = async <K extends PublicationType>(params: {
   const challengeFile = wordfilterChallenge({ challengeSettings: params.settings });
 
   const result = await challengeFile.getChallenge({
-    challengeSettings: params.settings,
     challengeRequestMessage: {
       [params.publicationType]: params.publication
     } as unknown as ChallengeRequestMessage,
     challengeIndex: 0,
-    community: {} as unknown as GetChallengeArgsInput["community"]
+    community: {} as unknown as GetChallengeArgsInput["community"],
+    log
   });
 
   if (!("success" in result)) {
@@ -484,10 +487,10 @@ describe("getChallenge", () => {
       challengeSettings: buildSettings({ wordfilters: JSON.stringify(DEFAULT_RULES) })
     });
     const result = await challengeFile.getChallenge({
-      challengeSettings: buildSettings({ wordfilters: JSON.stringify(DEFAULT_RULES) }),
       challengeRequestMessage: {} as unknown as GetChallengeArgsInput["challengeRequestMessage"],
       challengeIndex: 0,
-      community: {} as unknown as GetChallengeArgsInput["community"]
+      community: {} as unknown as GetChallengeArgsInput["community"],
+      log
     });
     expect(result).toEqual({
       success: false,

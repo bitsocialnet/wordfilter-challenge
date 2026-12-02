@@ -159,7 +159,7 @@ const parseFieldNames = (fieldNames: string | undefined): string[] => {
 const getChallenge = async ({
   challengeSettings,
   challengeRequestMessage
-}: GetChallengeArgsInput): Promise<ChallengeResultInput> => {
+}: GetChallengeArgsInput & { challengeSettings: CommunityChallengeSetting }): Promise<ChallengeResultInput> => {
   const publications = derivePublicationsFromChallengeRequest(challengeRequestMessage);
   if (!publications) {
     return { success: false, error: "Could not derive publication from challenge request." };
@@ -283,12 +283,18 @@ const validateChallengeSettings = ({
   }
 };
 
-function ChallengeFileFactory(_args: {
+function ChallengeFileFactory({ challengeSettings }: {
   challengeSettings: CommunityChallengeSetting;
 }): ChallengeFileInput {
   // Deliberately cheap and non-throwing: the factory runs on load as well as on edit, so throwing here
   // would fail community startup rather than the offending edit.
-  return { getChallenge, optionInputs, type, description, validateChallengeSettings };
+  return {
+    getChallenge: (args) => getChallenge({ ...args, challengeSettings }),
+    optionInputs,
+    type,
+    description,
+    validateChallengeSettings: (args) => validateChallengeSettings({ ...args, challengeSettings })
+  };
 }
 
 export { description, optionInputs, getChallenge, validateChallengeSettings };
