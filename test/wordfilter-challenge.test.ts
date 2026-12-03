@@ -1,5 +1,5 @@
-import Logger from "@pkcprotocol/pkc-logger";
-import { describe, expect, it } from "vitest";
+import Logger, { createLogger } from "@pkcprotocol/pkc-logger";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import wordfilterChallenge, {
   description,
   optionInputs,
@@ -111,6 +111,7 @@ const runChallenge = async <K extends PublicationType>(params: {
   settings: CommunityChallengeSetting;
   publicationType: K;
   publication: Publication<K>;
+  log?: GetChallengeArgsInput["log"];
 }): Promise<Extract<ChallengeResultInput, { success: boolean }>> => {
   const challengeFile = wordfilterChallenge({ challengeSettings: params.settings });
 
@@ -120,7 +121,7 @@ const runChallenge = async <K extends PublicationType>(params: {
     } as unknown as ChallengeRequestMessage,
     challengeIndex: 0,
     community: {} as unknown as GetChallengeArgsInput["community"],
-    log
+    log: params.log ?? log
   });
 
   if (!("success" in result)) {
@@ -513,7 +514,96 @@ describe("getChallenge", () => {
   });
 });
 
+describe("getChallenge logging", () => {
+  const namespace = "wordfilter-challenge:logging-test";
+
+  // The buffer keeps only enabled namespaces, errors included.
+  beforeAll(() => Logger.enable(`${namespace}*`));
+  afterAll(() => Logger.disable());
+
+  const linesFor = async (
+    settings: CommunityChallengeSetting,
+    comment: Partial<Publication<"comment">>
+  ) => {
+    const testLog = createLogger({ namespace });
+    await runChallenge({
+      settings,
+      publicationType: "comment",
+      publication: buildComment(comment),
+      log: testLog
+    });
+    return testLog.getLogs().entries.map(({ level, msg }) => ({ level, msg }));
+  };
+
+  it("logs the field, rule index and src of a rejection, and not the field's value", async () => {
+    const lines = await linesFor(buildSettings({ wordfilters: JSON.stringify(DEFAULT_RULES) }), {
+      content: "private prose SPAMWORD more prose"
+    });
+    expect(lines).toEqual([
+      { level: "log", msg: 'rejected: comment.content matches wordfilter/v1/rules[1] ("spamword")' }
+    ]);
+  });
+
+  it("logs a src containing format specifiers verbatim", async () => {
+    const lines = await linesFor(
+      buildSettings({ wordfilters: JSON.stringify([{ src: "100%% %s", dst: "all" }]) }),
+      { content: "100%% %s" }
+    );
+    expect(lines.map(({ msg }) => msg)).toEqual([
+      'rejected: comment.content matches wordfilter/v1/rules[0] ("100%% %s")'
+    ]);
+  });
+
+  it("logs nothing for a publication that passes", async () => {
+    expect(
+      await linesFor(buildSettings({ wordfilters: JSON.stringify(DEFAULT_RULES) }), { content: "butt" })
+    ).toEqual([]);
+  });
+
+  it("logs unparseable settings as an error", async () => {
+    const lines = await linesFor(buildSettings({ wordfilters: "not json" }), { content: "anything" });
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.level).toBe("error");
+    expect(lines[0]?.msg).toContain(
+      "Invalid wordfilter challenge settings: wordfilter/v1/rules is not valid JSON"
+    );
+  });
+
+  it("logs a challenge request carrying no publication", async () => {
+    const testLog = createLogger({ namespace });
+    await wordfilterChallenge({
+      challengeSettings: buildSettings({ wordfilters: JSON.stringify(DEFAULT_RULES) })
+    }).getChallenge({
+      challengeRequestMessage: {} as unknown as GetChallengeArgsInput["challengeRequestMessage"],
+      challengeIndex: 0,
+      community: {} as unknown as GetChallengeArgsInput["community"],
+      log: testLog
+    });
+    expect(testLog.getLogs().entries.map(({ level, msg }) => ({ level, msg }))).toEqual([
+      { level: "log", msg: "Could not derive publication from challenge request." }
+    ]);
+  });
+});
+
 describe("validateChallengeSettings", () => {
+  // pkc-js passes the hook no challengeSettings (pkc-js#651), so the factory has to bind its own.
+  it("validates the factory's settings when called the way pkc-js calls it", () => {
+    const validateThroughFactory = (wordfilters: string) => {
+      const args = {
+        community: {},
+        challengeIndex: 0,
+        log
+      } as unknown as Parameters<
+        NonNullable<ReturnType<typeof wordfilterChallenge>["validateChallengeSettings"]>
+      >[0];
+      const challengeFile = wordfilterChallenge({ challengeSettings: buildSettings({ wordfilters }) });
+      return challengeFile.validateChallengeSettings?.(args);
+    };
+
+    expect(() => validateThroughFactory(JSON.stringify(DEFAULT_RULES))).not.toThrow();
+    expect(() => validateThroughFactory("not json")).toThrow(`${WORDFILTER_V1_RULES_OPTION} is not valid JSON`);
+  });
+
   const expectValid = (settings: CommunityChallengeSetting) =>
     expect(() => validateChallengeSettings({ challengeSettings: settings })).not.toThrow();
 
