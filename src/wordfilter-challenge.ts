@@ -158,11 +158,14 @@ const parseFieldNames = (fieldNames: string | undefined): string[] => {
 
 const getChallenge = async ({
   challengeSettings,
-  challengeRequestMessage
+  challengeRequestMessage,
+  log
 }: GetChallengeArgsInput & { challengeSettings: CommunityChallengeSetting }): Promise<ChallengeResultInput> => {
   const publications = derivePublicationsFromChallengeRequest(challengeRequestMessage);
   if (!publications) {
-    return { success: false, error: "Could not derive publication from challenge request." };
+    const error = "Could not derive publication from challenge request.";
+    log(error);
+    return { success: false, error };
   }
 
   // validateChallengeSettings rejects an unparseable config at edit time, so reaching this catch means a
@@ -174,7 +177,9 @@ const getChallenge = async ({
     rules = parseRules(challengeSettings?.options?.[WORDFILTER_V1_RULES_OPTION]);
     fieldNames = parseFieldNames(challengeSettings?.options?.[WORDFILTER_V1_FIELD_NAMES_OPTION]);
   } catch (e) {
-    return { success: false, error: `Invalid wordfilter challenge settings: ${(e as Error).message}` };
+    const error = `Invalid wordfilter challenge settings: ${(e as Error).message}`;
+    log.error("%s", error);
+    return { success: false, error };
   }
 
   if (!rules.length) {
@@ -194,8 +199,12 @@ const getChallenge = async ({
     }
 
     const lowerCasedValue = value.toLowerCase();
-    for (const rule of rules) {
+    for (const [ruleIndex, rule] of rules.entries()) {
       if (lowerCasedValue.includes(rule.src.toLowerCase())) {
+        // Every RPC client of the node can read this log, so it names the rule, which is public by
+        // requirement, and never the field's value. Arguments rather than a template, because the first
+        // argument is a format string and an owner's src may contain a `%`.
+        log('rejected: %s matches %s[%s] ("%s")', fieldName, WORDFILTER_V1_RULES_OPTION, ruleIndex, rule.src);
         return { success: false, error };
       }
     }

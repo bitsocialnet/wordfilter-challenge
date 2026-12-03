@@ -219,7 +219,7 @@ When that happens the publication is rejected with the challenge's `error` messa
 
 ## Requirements
 
-- pkc-js `>=0.0.85`, for `publicOptions` ([pkc-js#282](https://github.com/pkcprotocol/pkc-js/issues/282)) and `validateChallengeSettings` ([pkc-js#283](https://github.com/pkcprotocol/pkc-js/issues/283))
+- pkc-js `>=0.0.171`, for the `log` passed to `getChallenge` ([pkc-js#626](https://github.com/pkcprotocol/pkc-js/pull/626)) and the current challenge hook arguments ([pkc-js#651](https://github.com/pkcprotocol/pkc-js/pull/651)). This is a requirement on the node running the community, not on publishing clients
 - Node.js `>=22`
 - ESM-only environment
 
@@ -322,6 +322,18 @@ An option has to be public when a client cannot satisfy the challenge without re
 The `src === dst`, duplicate `src` and `dst`-contains-`src` checks all compare case-insensitively, because matching is case-insensitive: `{src: "LOL", dst: "lol"}` replaces nothing just as surely as `{src: "lol", dst: "lol"}` does.
 
 The `dst` containing `src` rule is what guarantees the client's loop terminates. Without it a rule like `lol` becomes `lolol` produces output that always contains a filtered word, making every post permanently unpublishable.
+
+### Logs
+
+`getChallenge` writes to the `log` pkc-js passes it, so an owner can find out why a publication was rejected through `pkc.getLogs`, filtered by the `publicKey` or `signature` tag pkc-js adds. pkc-js keeps only lines whose namespace is enabled, for example with `DEBUG=pkc-js:local-community:challenge-exchange:*`.
+
+| Level | When | Line |
+|---|---|---|
+| `log` | a field contains a filtered word | `rejected: comment.content matches wordfilter/v1/rules[0] ("cloud")` |
+| `log` | the challenge request carries no publication | `Could not derive publication from challenge request.` |
+| `log.error` | the saved settings do not parse | `Invalid wordfilter challenge settings: ...` |
+
+Only the first match is logged, and a publication that passes logs nothing. The text of the publication is never logged, because every RPC client of the node can read these lines. The rule's `src` is, because the rules are public already.
 
 ## Migrating from 0.1.x and 0.2.0
 
