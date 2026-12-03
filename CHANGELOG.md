@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0](https://github.com/bitsocialnet/wordfilter-challenge/compare/v0.3.3...v0.4.0) (2026-12-03)
+
+### ⚠ BREAKING CHANGES
+
+* the optional peer range on @pkcprotocol/pkc-js is now
+>=0.0.171, the release whose hooks this package is written against. The
+wordfilter/v1 contract is unchanged, and publishing clients are unaffected.
+
+### Features
+
+* log rejections through the log pkc-js passes and require pkc-js 0.0.171 ([#13](https://github.com/bitsocialnet/wordfilter-challenge/issues/13)) ([9f68ae6](https://github.com/bitsocialnet/wordfilter-challenge/commit/9f68ae612a6179038b69382135dcb20d55aa21c3)), closes [#10](https://github.com/bitsocialnet/wordfilter-challenge/issues/10) [#11](https://github.com/bitsocialnet/wordfilter-challenge/issues/11)
+
 ## [0.3.3](https://github.com/bitsocialnet/wordfilter-challenge/compare/v0.3.2...v0.3.3) (2026-12-03)
 
 ### Bug Fixes
