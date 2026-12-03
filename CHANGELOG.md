@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.3](https://github.com/bitsocialnet/wordfilter-challenge/compare/v0.3.2...v0.3.3) (2026-12-03)
+
+### Bug Fixes
+
+* **challenge:** support pkc-js 0.0.171 in Wordfilter ([ce64ba7](https://github.com/bitsocialnet/wordfilter-challenge/commit/ce64ba7101652dff8f9ce206f29cb432a3cb99b2))
+
 ## [0.3.2](https://github.com/bitsocialnet/wordfilter-challenge/compare/v0.3.1...v0.3.2) (2026-11-26)
 
 ### Bug Fixes
