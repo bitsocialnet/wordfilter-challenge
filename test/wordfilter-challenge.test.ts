@@ -798,6 +798,20 @@ describe("validateChallengeSettings", () => {
     ).not.toThrow();
   });
 
+  // Clients merge every wordfilter challenge's rules, so a loop across challenges is a loop.
+  it("rejects a dst containing another wordfilter challenge's src, in either direction", () => {
+    const own = buildSettings({ wordfilters: JSON.stringify([{ src: "x", dst: "y" }]) });
+    const validate = (other: WordfilterRule[]) =>
+      validateChallengeSettings({
+        challengeSettings: own,
+        challengeIndex: 0,
+        community: { settings: { challenges: [own, buildSettings({ wordfilters: JSON.stringify(other) })] } }
+      });
+    expect(() => validate([{ src: "Y", dst: "z" }])).toThrow(/dst 'y' contains src 'Y' across this challenge and challenge 1/);
+    expect(() => validate([{ src: "z", dst: "oxo" }])).toThrow(/dst 'oxo' contains src 'x'/);
+    expect(() => validate([{ src: "z", dst: "w" }])).not.toThrow();
+  });
+
   it("rejects a src or dst longer than 128 characters", () => {
     const long = "a".repeat(129);
     expectRejected(

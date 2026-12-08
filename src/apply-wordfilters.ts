@@ -69,6 +69,14 @@ export const MAX_PASSES = 32;
  */
 export const MAX_OUTPUT_LENGTH = 80_000;
 
+/**
+ * The most replacements a client makes across all passes before giving up. Part of the contract. Passes and
+ * rules alone bound the work too loosely: 256 one-character rules forming a cycle, ordered so each pass
+ * rewrites every character 128 times, cost 32 x 128 x 80,000 replacements, about 15 s. Real text needs at most
+ * a few full rewrites of the largest post (80,000 replacements each), so this is three of those.
+ */
+export const MAX_REPLACEMENTS = 250_000;
+
 export const escapeRegExp = (str: string): string => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // Case-insensitive means Unicode simple case folding, which is what the `u` + `i` flags give. The community
@@ -91,7 +99,12 @@ interface CompiledRule {
 
 // `String.replace` with a global regex starts at 0 and resets `lastIndex`, so one compiled pattern per rule is
 // safe to reuse across passes, and building it once keeps the fixed cost of a pass down.
-const applyOnce = (text: string, rules: readonly CompiledRule[], maxLength: number): string =>
+const applyOnce = (
+  text: string,
+  rules: readonly CompiledRule[],
+  maxLength: number,
+  budget: { replacementsLeft: number }
+): string =>
   rules.reduce((acc, { pattern, dst }) => {
     // Checked per replacement, not per pass: a single pass of `a -> <128 chars>` multiplies the length by 128.
     let length = acc.length;
@@ -100,6 +113,7 @@ const applyOnce = (text: string, rules: readonly CompiledRule[], maxLength: numb
     return acc.replace(pattern, (match) => {
       length += dst.length - match.length;
       if (length > maxLength) throw new Error("wordfilter output exceeded the maximum length");
+      if (--budget.replacementsLeft < 0) throw new Error("wordfilter rules made too many replacements");
       return dst;
     });
   }, text);
@@ -113,8 +127,9 @@ const applyOnce = (text: string, rules: readonly CompiledRule[], maxLength: numb
  * the community checks for.
  *
  * @throws if the rules do not stabilise within `maxPasses` ({@link MAX_PASSES}), or a replacement grows the
- * output past `maxLength` ({@link MAX_OUTPUT_LENGTH}). Both protect the client from a hostile rule set, and
- * the pass limit is part of the contract so every client agrees on which texts can be posted. A caller that
+ * output past `maxLength` ({@link MAX_OUTPUT_LENGTH}), or they make more than `maxReplacements`
+ * ({@link MAX_REPLACEMENTS}) replacements in total. All three protect the client from a hostile rule set, and
+ * the pass and replacement limits are part of the contract so every client agrees on which texts can be posted. A caller that
  * catches the throw must not publish the text.
  * `validateChallengeSettings` rejects the rule sets that loop forever within one challenge (no `dst` may
  * contain any `src`), but a client cannot know which implementation published the rules it is applying.
@@ -128,12 +143,14 @@ export function applyWordfilters(
   text: string,
   rules: readonly WordfilterRule[],
   maxPasses: number = MAX_PASSES,
-  maxLength: number = MAX_OUTPUT_LENGTH
+  maxLength: number = MAX_OUTPUT_LENGTH,
+  maxReplacements: number = MAX_REPLACEMENTS
 ): string {
   const compiled = rules.map(({ src, dst }) => ({ pattern: srcRegExp(src, "giu"), dst }));
+  const budget = { replacementsLeft: maxReplacements };
   let out = text;
   for (let pass = 0; pass < maxPasses; pass++) {
-    const next = applyOnce(out, compiled, maxLength);
+    const next = applyOnce(out, compiled, maxLength, budget);
     if (next === out) return out;
     out = next;
   }

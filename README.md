@@ -124,12 +124,13 @@ const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 // uses. Under plain "gi" the Kelvin sign is not a k, the community says it is, and the post can never pass.
 // The `() => dst` replacer, not a plain `dst`: `String.replace` reads `$&` and friends out of a string
 // replacement, and rules are literal on both sides.
-const applyOnce = (text, compiled, maxLength) =>
+const applyOnce = (text, compiled, maxLength, budget) =>
     compiled.reduce((acc, { pattern, dst }) => {
         let length = acc.length;
         return acc.replace(pattern, (match) => {
             length += dst.length - match.length;
             if (length > maxLength) throw new Error("wordfilter output exceeded the maximum length");
+            if (--budget.replacementsLeft < 0) throw new Error("wordfilter rules made too many replacements");
             return dst;
         });
     }, text);
@@ -139,13 +140,15 @@ export function applyWordfilters(
     rules,
     maxPasses = 32,
     // BSIP-4 caps a pubsub message at 80,000 bytes, and .length never exceeds a text's UTF-8 bytes.
-    maxLength = 80_000
+    maxLength = 80_000,
+    maxReplacements = 250_000
 ) {
     // Compiled once: a global regex used by `replace` starts at 0 every time, so it is safe to reuse.
     const compiled = rules.map(({ src, dst }) => ({ pattern: new RegExp(escapeRegExp(src), "giu"), dst }));
+    const budget = { replacementsLeft: maxReplacements };
     let out = text;
     for (let pass = 0; pass < maxPasses; pass++) {
-        const next = applyOnce(out, compiled, maxLength);
+        const next = applyOnce(out, compiled, maxLength, budget);
         if (next === out) return out;
         out = next;
     }
@@ -155,7 +158,7 @@ export function applyWordfilters(
 
 Stable output contains no filtered word by definition, which is exactly what the community checks for.
 
-Both limits protect your client from a community whose rules are built to keep it looping or to grow the text on every pass, including two challenges whose rules are harmless apart and grow or cycle without end once merged. The 32-pass limit is part of the contract, so every client agrees on which texts can be posted: real rule sets settle in one pass, or two or three when replacements join up. The length limit exists for the loop's memory, since a growing rule can multiply the text on every pass long before pkc-js checks the publication's size; any text it stops is too big to send anyway. With at most 256 rules, 32 passes and 80,000 characters, the worst a hostile community can cost a poster is well under a second per attempt. If a limit throws, do not publish; show the author an error.
+The limits protect your client from a community whose rules are built to keep it looping or to grow the text on every pass, including challenges whose rules are harmless apart and grow or cycle without end once merged. The 32-pass and 250,000-replacement limits are part of the contract, so every client agrees on which texts can be posted: real rule sets settle in one pass, or two or three when replacements join up, and even rewriting every character of the largest possible post three times is only 240,000 replacements. The replacement limit is what bounds a cycle: 256 one-character rules arranged so each pass rewrites every character 128 times would otherwise cost 32 × 128 × 80,000 replacements, about 15 seconds. The length limit exists for the loop's memory, since a growing rule can multiply the text on every pass long before pkc-js checks the publication's size; any text it stops is too big to send anyway. Measured worst case with all three: about 20 ms of replacing, plus about 65 ms for 256 rules to scan 80,000 characters 32 times. If a limit throws, do not publish; show the author an error.
 
 Copying that function is the expected path: your client sees the challenge through `community.challenges` and has no reason to depend on the package that produced it. If you do already bundle npm packages, the same function is exported as `applyWordfilters` from `@bitsocial/wordfilter-challenge`, with nothing from pkc-js behind it.
 
@@ -343,7 +346,7 @@ An option has to be public when a client cannot satisfy the challenge without re
 - an empty `src`
 - `src === dst`
 - the same `src` in more than one rule
-- any `dst` containing any `src`
+- any `dst` containing any `src`, including a `src` of another challenge on the community that publishes `wordfilter/v1/rules`, since clients merge them
 - more than 256 rules in total across the community's challenges that publish `wordfilter/v1/rules`, whichever implementation they are, since clients merge them; or a `src` or `dst` longer than 128 characters
 - `wordfilter/v1/fieldNames`, when set, unparseable, not an array of non-empty strings, containing a path whose first segment is not a publication type (`comment`, `vote`, `commentEdit`, `commentModeration`, `communityEdit`), or missing from `publicOptions`
 

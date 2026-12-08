@@ -4,6 +4,7 @@ import {
   containsSrc,
   MAX_OUTPUT_LENGTH,
   MAX_PASSES,
+  MAX_REPLACEMENTS,
   escapeRegExp,
   type WordfilterRule
 } from "../src/apply-wordfilters.js";
@@ -137,10 +138,40 @@ describe("applyWordfilters", () => {
       { src: "y", dst: "z" }
     ];
     const started = Date.now();
+    expect(() => applyWordfilters("x".repeat(100), merged)).toThrow("wordfilter rules did not stabilise");
     expect(() => applyWordfilters("x".repeat(MAX_OUTPUT_LENGTH), merged)).toThrow(
-      "wordfilter rules did not stabilise"
+      "wordfilter rules made too many replacements"
     );
     expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  // Review on #16: 256 one-character rules in a cycle, interleaved so each pass rewrites every character 128
+  // times, cost 32 x 128 x 80,000 replacements (~15 s) under the pass and rule limits alone.
+  it("stops a worst-case 256-rule cycle at MAX_REPLACEMENTS, quickly", () => {
+    const symbols = Array.from({ length: 256 }, (_, index) => String.fromCodePoint(0x4e00 + index));
+    const cycle: WordfilterRule[] = symbols.map((src, index) => ({ src, dst: symbols[(index + 1) % 256]! }));
+    const interleaved = Array.from({ length: 128 }, (_, index) => [cycle[index]!, cycle[index + 128]!]).flat();
+    const started = Date.now();
+    expect(() => applyWordfilters(symbols[0]!.repeat(MAX_OUTPUT_LENGTH), interleaved)).toThrow(
+      "wordfilter rules made too many replacements"
+    );
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it("allows MAX_REPLACEMENTS replacements, and not one more", () => {
+    const rules: WordfilterRule[] = [{ src: "a", dst: "b" }];
+    expect(applyWordfilters("a".repeat(10), rules, MAX_PASSES, MAX_OUTPUT_LENGTH, 10)).toBe("b".repeat(10));
+    expect(() => applyWordfilters("a".repeat(11), rules, MAX_PASSES, MAX_OUTPUT_LENGTH, 10)).toThrow(
+      "wordfilter rules made too many replacements"
+    );
+    // A full rewrite of the largest post, cascaded through three rules, fits.
+    const cascade: WordfilterRule[] = [
+      { src: "a", dst: "b" },
+      { src: "b", dst: "c" },
+      { src: "c", dst: "d" }
+    ];
+    expect(3 * MAX_OUTPUT_LENGTH).toBeLessThanOrEqual(MAX_REPLACEMENTS);
+    expect(applyWordfilters("a".repeat(MAX_OUTPUT_LENGTH), cascade)).toBe("d".repeat(MAX_OUTPUT_LENGTH));
   });
 
   // Within MAX_PASSES a growing rule multiplies the length every pass; the cap stops it mid-pass.

@@ -218,29 +218,33 @@ const getChallenge = async ({
 
 // Everything here is a mistake that would otherwise surface as every author being rejected, long after the
 // owner saved the config. Sync and no network, per docs/protocol/challenge-authoring.md.
-// Rules this community publishes across every challenge carrying `wordfilter/v1/rules`, whichever
-// implementation it is: the limit is on what a client has to merge, so it counts the whole community.
-// Another challenge's unparseable rules count as none here; its own validator rejects them.
-const countCommunityRules = (community: unknown): number | undefined => {
+// The rules of every challenge on the community carrying `wordfilter/v1/rules`, whichever implementation it
+// is, from the settings pkc-js passes the validator. A client merges all of them into one call, so limits and
+// loop checks have to see the whole community. Another challenge's unparseable rules count as none here; its
+// own validator rejects them. Undefined when called without a community.
+const communityRuleSets = (community: unknown): { challengeIndex: number; rules: WordfilterRule[] }[] | undefined => {
   const challenges = (community as { settings?: { challenges?: readonly CommunityChallengeSetting[] } } | undefined)
     ?.settings?.challenges;
   if (!Array.isArray(challenges)) return undefined;
-  return challenges.reduce((total, challenge) => {
+  return challenges.flatMap((challenge, challengeIndex) => {
     const raw = challenge?.options?.[WORDFILTER_V1_RULES_OPTION];
-    if (raw === undefined) return total;
+    if (raw === undefined) return [];
     try {
-      return total + parseRules(raw).length;
+      return [{ challengeIndex, rules: parseRules(raw) }];
     } catch {
-      return total;
+      return [];
     }
-  }, 0);
+  });
 };
 
 const validateChallengeSettings = ({
   challengeSettings,
-  community
+  community,
+  challengeIndex
 }: {
   challengeSettings: CommunityChallengeSetting;
+  /** This challenge's index in the community's challenges, as pkc-js passes it. */
+  challengeIndex?: number;
   /** What pkc-js passes: the community as the edit would leave it, including every challenge's settings. */
   community?: unknown;
 }): void => {
@@ -260,7 +264,8 @@ const validateChallengeSettings = ({
 
   // A client merges every wordfilter challenge's rules into one call, so the limit is on the total; a
   // per-challenge limit alone would be bypassed by adding challenges. Clients skip a community over it.
-  const communityRules = countCommunityRules(community);
+  const ruleSets = communityRuleSets(community);
+  const communityRules = ruleSets?.reduce((total, set) => total + set.rules.length, 0);
   if (communityRules !== undefined && communityRules > MAX_RULES) {
     throw new Error(
       `the community's wordfilter challenges publish ${communityRules} ${WORDFILTER_V1_RULES_OPTION} in total, the maximum is ${MAX_RULES}: clients merge them and skip a community over the limit`
@@ -306,6 +311,27 @@ const validateChallengeSettings = ({
         throw new Error(
           `${WORDFILTER_V1_RULES_OPTION}[${index}].dst ('${dst}') contains rule ${otherIndex}'s src ('${src}'): the replacement would itself be filtered, so no text could ever pass`
         );
+      }
+    }
+  }
+
+  // The same check across challenges: the client merges them, so x -> y in one challenge and y -> x in
+  // another loop as surely as within one. Both directions, because the other challenge may be another
+  // implementation whose validator does not look at ours.
+  for (const { challengeIndex: otherIndex, rules: otherRules } of ruleSets ?? []) {
+    if (otherIndex === challengeIndex) continue;
+    for (const own of rules) {
+      for (const other of otherRules) {
+        const [from, into] = containsSrc(own.dst, other.src)
+          ? [own.dst, other.src]
+          : containsSrc(other.dst, own.src)
+            ? [other.dst, own.src]
+            : [];
+        if (from !== undefined) {
+          throw new Error(
+            `dst '${from}' contains src '${into}' across this challenge and challenge ${otherIndex}: clients merge every wordfilter challenge's rules, so the replacement would itself be filtered`
+          );
+        }
       }
     }
   }
