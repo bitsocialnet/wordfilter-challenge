@@ -62,16 +62,17 @@ This is the section that matters if you are building a frontend that publishes t
 
 Collect the rules from every challenge on the community that publishes `wordfilter/v1/rules`, in challenge order. A community may have more than one.
 
+Do this when the author publishes, not when the community loads. Readers never need the rules, and a hostile community record then costs only the people posting to it.
+
 ```js
 const isRule = (rule) => typeof rule?.src === "string" && rule.src !== "" && typeof rule?.dst === "string";
-// escapeRegExp is defined in step 2.
-const containsSrc = (text, src) => new RegExp(escapeRegExp(src), "iu").test(text);
-// A rule set where a replacement is itself filtered can never be satisfied, so it is malformed too.
-const replacementIsFiltered = (rules) => rules.some(({ dst }) => rules.some(({ src }) => containsSrc(dst, src)));
 const isFieldName = (name) => typeof name === "string";
 
+// The most rules a community may publish across all its wordfilter/v1 challenges together.
+const MAX_RULES = 256;
+
 function getWordfilterConfigs(community) {
-    return (community.challenges ?? [])
+    const configs = (community.challenges ?? [])
         .filter((challenge) => challenge.publicOptions?.["wordfilter/v1/rules"])
         .map((challenge) => {
             try {
@@ -89,7 +90,7 @@ function getWordfilterConfigs(community) {
                       ];
                 // JSON.parse is happy to hand back null, an object or an array of numbers, and
                 // applyWordfilters would throw on any of them. Treat the wrong shape like bad JSON.
-                if (!Array.isArray(rules) || !rules.every(isRule) || replacementIsFiltered(rules)) return undefined;
+                if (!Array.isArray(rules) || !rules.every(isRule)) return undefined;
                 if (!Array.isArray(fieldNames) || !fieldNames.every(isFieldName)) return undefined;
                 return { rules, fieldNames };
             } catch {
@@ -99,6 +100,10 @@ function getWordfilterConfigs(community) {
             }
         })
         .filter(Boolean);
+    // Over the limit, the whole configuration is malformed: skip all of it. The community then rejects the
+    // publication with its error, which is right, because that board is misconfigured.
+    const total = configs.reduce((sum, { rules }) => sum + rules.length, 0);
+    return total > MAX_RULES ? [] : configs;
 }
 ```
 
@@ -132,19 +137,14 @@ const applyOnce = (text, compiled, maxLength) =>
 export function applyWordfilters(
     text,
     rules,
-    maxPasses = Infinity,
-    maxLength = Math.max(1024 * 1024, text.length),
-    maxWork = Math.max(64 * 1024 * 1024, 8 * text.length * rules.length)
+    maxPasses = 32,
+    // BSIP-4 caps a pubsub message at 80,000 bytes, and .length never exceeds a text's UTF-8 bytes.
+    maxLength = 80_000
 ) {
     // Compiled once: a global regex used by `replace` starts at 0 every time, so it is safe to reuse.
     const compiled = rules.map(({ src, dst }) => ({ pattern: new RegExp(escapeRegExp(src), "giu"), dst }));
     let out = text;
-    let work = 0;
     for (let pass = 0; pass < maxPasses; pass++) {
-        // What a pass costs: every rule scans the whole text, plus a fixed 64 for the call itself, so a short
-        // text that cycles cannot run millions of nearly free passes.
-        work += (out.length + 64) * rules.length;
-        if (work > maxWork) break;
         const next = applyOnce(out, compiled, maxLength);
         if (next === out) return out;
         out = next;
@@ -155,7 +155,7 @@ export function applyWordfilters(
 
 Stable output contains no filtered word by definition, which is exactly what the community checks for.
 
-The limits protect your client from a community whose rules are built to keep it looping or to grow the text on every pass, including two challenges whose rules are harmless apart and grow or cycle without end once merged. They are not part of the contract: the community checks only the result. They cap work and length, not passes, because the number of passes a text needs depends on the text: `ab → a` on `a` followed by twenty `b`s needs twenty passes, one `b` at a time, and a valid rule can grow the text so it needs passes its input never counted. A pass limit tied to the input rejects such text; one tied to the output rises as fast as a hostile text grows and leaves the work quadratic. A work budget lets settling text take the passes it needs and stops growing or cycling text in a fraction of a second. If a limit throws, do not publish; show the author an error.
+Both limits protect your client from a community whose rules are built to keep it looping or to grow the text on every pass, including two challenges whose rules are harmless apart and grow or cycle without end once merged. The 32-pass limit is part of the contract, so every client agrees on which texts can be posted: real rule sets settle in one pass, or two or three when replacements join up. The length limit exists for the loop's memory, since a growing rule can multiply the text on every pass long before pkc-js checks the publication's size; any text it stops is too big to send anyway. With at most 256 rules, 32 passes and 80,000 characters, the worst a hostile community can cost a poster is well under a second per attempt. If a limit throws, do not publish; show the author an error.
 
 Copying that function is the expected path: your client sees the challenge through `community.challenges` and has no reason to depend on the package that produced it. If you do already bundle npm packages, the same function is exported as `applyWordfilters` from `@bitsocial/wordfilter-challenge`, with nothing from pkc-js behind it.
 
@@ -344,7 +344,7 @@ An option has to be public when a client cannot satisfy the challenge without re
 - `src === dst`
 - the same `src` in more than one rule
 - any `dst` containing any `src`
-- more than 64 rules, or a `src` or `dst` longer than 128 characters
+- more than 256 rules in total across the community's challenges that publish `wordfilter/v1/rules`, whichever implementation they are, since clients merge them; or a `src` or `dst` longer than 128 characters
 - `wordfilter/v1/fieldNames`, when set, unparseable, not an array of non-empty strings, containing a path whose first segment is not a publication type (`comment`, `vote`, `commentEdit`, `commentModeration`, `communityEdit`), or missing from `publicOptions`
 
 The `src === dst`, duplicate `src` and `dst`-contains-`src` checks all compare under Unicode simple case folding, because matching does: `{src: "LOL", dst: "lol"}` replaces nothing just as surely as `{src: "lol", dst: "lol"}` does.

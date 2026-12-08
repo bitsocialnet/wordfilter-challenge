@@ -10,12 +10,12 @@ import {
   containsSrc,
   DEFAULT_FIELD_NAMES,
   equalsFolded,
+  MAX_RULES,
   WORDFILTER_V1_FIELD_NAMES_OPTION,
   WORDFILTER_V1_RULES_OPTION,
   type WordfilterRule
 } from "./apply-wordfilters.js";
 
-const MAX_RULES = 64;
 const MAX_RULE_STRING_LENGTH = 128;
 
 const DEFAULT_ERROR =
@@ -218,10 +218,31 @@ const getChallenge = async ({
 
 // Everything here is a mistake that would otherwise surface as every author being rejected, long after the
 // owner saved the config. Sync and no network, per docs/protocol/challenge-authoring.md.
+// Rules this community publishes across every challenge carrying `wordfilter/v1/rules`, whichever
+// implementation it is: the limit is on what a client has to merge, so it counts the whole community.
+// Another challenge's unparseable rules count as none here; its own validator rejects them.
+const countCommunityRules = (community: unknown): number | undefined => {
+  const challenges = (community as { settings?: { challenges?: readonly CommunityChallengeSetting[] } } | undefined)
+    ?.settings?.challenges;
+  if (!Array.isArray(challenges)) return undefined;
+  return challenges.reduce((total, challenge) => {
+    const raw = challenge?.options?.[WORDFILTER_V1_RULES_OPTION];
+    if (raw === undefined) return total;
+    try {
+      return total + parseRules(raw).length;
+    } catch {
+      return total;
+    }
+  }, 0);
+};
+
 const validateChallengeSettings = ({
-  challengeSettings
+  challengeSettings,
+  community
 }: {
   challengeSettings: CommunityChallengeSetting;
+  /** What pkc-js passes: the community as the edit would leave it, including every challenge's settings. */
+  community?: unknown;
 }): void => {
   // A client that cannot read the rules cannot satisfy them, so publication is required rather than the
   // owner's call. See "Require publication when clients need to read it" in challenge-authoring.md.
@@ -235,6 +256,15 @@ const validateChallengeSettings = ({
 
   if (rules.length > MAX_RULES) {
     throw new Error(`${WORDFILTER_V1_RULES_OPTION} has ${rules.length} rules, the maximum is ${MAX_RULES}`);
+  }
+
+  // A client merges every wordfilter challenge's rules into one call, so the limit is on the total; a
+  // per-challenge limit alone would be bypassed by adding challenges. Clients skip a community over it.
+  const communityRules = countCommunityRules(community);
+  if (communityRules !== undefined && communityRules > MAX_RULES) {
+    throw new Error(
+      `the community's wordfilter challenges publish ${communityRules} ${WORDFILTER_V1_RULES_OPTION} in total, the maximum is ${MAX_RULES}: clients merge them and skip a community over the limit`
+    );
   }
 
   for (const [index, { src, dst }] of rules.entries()) {

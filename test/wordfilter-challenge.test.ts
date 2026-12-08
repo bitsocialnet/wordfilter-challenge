@@ -768,13 +768,34 @@ describe("validateChallengeSettings", () => {
     );
   });
 
-  it("rejects more than 64 rules", () => {
-    const rules = Array.from({ length: 65 }, (_, index) => ({
-      src: `src${index}`,
-      dst: `replacement${index}`
-    }));
-    expectRejected(buildSettings({ wordfilters: JSON.stringify(rules) }), /the maximum is 64/);
-    expectValid(buildSettings({ wordfilters: JSON.stringify(rules.slice(0, 64)) }));
+  const manyRules = (count: number, prefix = "src") =>
+    Array.from({ length: count }, (_, index) => ({ src: `${prefix}${index}`, dst: `replacement${index}` }));
+
+  it("rejects more than 256 rules in one challenge", () => {
+    expectRejected(buildSettings({ wordfilters: JSON.stringify(manyRules(257)) }), /the maximum is 256/);
+    expectValid(buildSettings({ wordfilters: JSON.stringify(manyRules(256)) }));
+  });
+
+  // Clients merge every wordfilter challenge's rules, so the limit is on the community's total.
+  it("rejects more than 256 rules across the community's wordfilter challenges", () => {
+    const own = buildSettings({ wordfilters: JSON.stringify(manyRules(200, "a")) });
+    const validate = (others: CommunityChallengeSetting[]) =>
+      validateChallengeSettings({
+        challengeSettings: own,
+        community: { settings: { challenges: [own, ...others] } }
+      });
+
+    expect(() => validate([buildSettings({ wordfilters: JSON.stringify(manyRules(57, "b")) })])).toThrow(
+      /publish 257 wordfilter\/v1\/rules in total, the maximum is 256/
+    );
+    expect(() => validate([buildSettings({ wordfilters: JSON.stringify(manyRules(56, "b")) })])).not.toThrow();
+    // Challenges without the rules key, and another challenge's unparseable rules, count as none.
+    expect(() =>
+      validate([
+        { name: "captcha", options: {} } as CommunityChallengeSetting,
+        buildSettings({ wordfilters: "not json" })
+      ])
+    ).not.toThrow();
   });
 
   it("rejects a src or dst longer than 128 characters", () => {

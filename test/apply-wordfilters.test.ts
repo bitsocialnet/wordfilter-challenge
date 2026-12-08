@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   applyWordfilters,
   containsSrc,
-  DEFAULT_MAX_OUTPUT_LENGTH,
-  DEFAULT_MAX_WORK,
+  MAX_OUTPUT_LENGTH,
+  MAX_PASSES,
   escapeRegExp,
   type WordfilterRule
 } from "../src/apply-wordfilters.js";
@@ -87,8 +87,8 @@ describe("applyWordfilters", () => {
   });
 
   it("throws when the rules never stabilise", () => {
-    // The rule set validateChallengeSettings exists to reject: dst contains src. The text grows every pass, so
-    // the pass limit grows with it and the length cap is what stops it.
+    // The rule set validateChallengeSettings exists to reject: dst contains src. Matches double every pass,
+    // so the length cap stops it before the pass limit.
     expect(() => applyWordfilters("lol", [{ src: "lol", dst: "lolol" }])).toThrow(
       "wordfilter output exceeded the maximum length"
     );
@@ -115,63 +115,37 @@ describe("applyWordfilters", () => {
   });
 
   // Issue #15: a text can need more passes than any constant, under a valid rule set.
-  it("has no default pass limit, so settling text takes the passes it needs", () => {
+  // The pass limit is part of the contract: every client gives up at the same point.
+  it("gives up after MAX_PASSES passes, and not before", () => {
     const rules: WordfilterRule[] = [{ src: "ab", dst: "a" }];
-    expect(applyWordfilters("a" + "b".repeat(20), rules)).toBe("a");
-    expect(applyWordfilters("a" + "b".repeat(500), rules)).toBe("a");
-  });
-
-  // A valid rule set can grow the text, and the grown text needs passes the input length never counted.
-  it("lets text that grows and then settles take the passes it needs", () => {
-    expect(applyWordfilters("ac", [{ src: "ab", dst: "a" }, { src: "c", dst: "b".repeat(20) }])).toBe("a");
-    const doubling: WordfilterRule[] = [{ src: "ab", dst: "bba" }];
-    const out = applyWordfilters("aaaaab", doubling);
-    expect(containsSrc(out, "ab")).toBe(false);
-    expect(out).toBe(applyWordfilters("aaaaab", doubling, 10_000));
-  });
-
-  // Review on #16: a pass limit tied to the output let a text growing every pass run ~1M passes, quadratic.
-  // Two challenges' rules, each valid alone, merged into one call.
-  it("stops text that grows every pass within the work budget, quickly", () => {
-    const merged: WordfilterRule[] = [
-      { src: "x", dst: "y" },
-      { src: "y", dst: "xz" }
-    ];
-    const started = Date.now();
-    expect(() => applyWordfilters("x", merged)).toThrow("wordfilter rules did not stabilise");
-    expect(Date.now() - started).toBeLessThan(2_000);
-    expect(() => applyWordfilters("x", merged, Infinity, Infinity, 10_000)).toThrow(
+    // Each pass removes one b, so n b's need n passes.
+    expect(applyWordfilters("a" + "b".repeat(MAX_PASSES - 1), rules)).toBe("a");
+    expect(() => applyWordfilters("a" + "b".repeat(MAX_PASSES + 1), rules)).toThrow(
       "wordfilter rules did not stabilise"
     );
   });
 
-  // Review on #16: counting only scanned characters let a one-character cycle run ~22M passes (~20 s).
-  it("stops a short cycling text quickly, charging each pass a fixed cost per rule", () => {
-    // Challenge A: x -> y. Challenge B: z -> x, y -> z. Each valid alone; merged, "x" cycles x -> y -> z -> x.
+  it("lets text that grows and then settles finish within MAX_PASSES", () => {
+    expect(applyWordfilters("ac", [{ src: "ab", dst: "a" }, { src: "c", dst: "b".repeat(20) }])).toBe("a");
+  });
+
+  // Two challenges' rules, each valid alone, merged into one call: the text cycles x -> y -> z -> x.
+  it("stops a cycling text at MAX_PASSES, quickly", () => {
     const merged: WordfilterRule[] = [
       { src: "x", dst: "y" },
       { src: "z", dst: "x" },
       { src: "y", dst: "z" }
     ];
     const started = Date.now();
-    expect(() => applyWordfilters("x", merged)).toThrow("wordfilter rules did not stabilise");
+    expect(() => applyWordfilters("x".repeat(MAX_OUTPUT_LENGTH), merged)).toThrow(
+      "wordfilter rules did not stabilise"
+    );
     expect(Date.now() - started).toBeLessThan(2_000);
   });
 
-  it("gives an input past the default work budget a few passes", () => {
-    // One pass over 600,000 characters with 128 rules is already past the default budget.
-    const rules: WordfilterRule[] = [
-      { src: "ab", dst: "c" },
-      ...Array.from({ length: 127 }, (_, index) => ({ src: `unused${index}`, dst: "-" }))
-    ];
-    const long = "ab".repeat(300_000);
-    expect(long.length * rules.length).toBeGreaterThan(DEFAULT_MAX_WORK);
-    expect(applyWordfilters(long, rules)).toBe("c".repeat(300_000));
-  });
-
-  it("throws once the output grows past maxLength", () => {
-    const growing: WordfilterRule[] = [{ src: "lol", dst: "lolol" }];
-    expect(() => applyWordfilters("lol", growing, 1_000_000, 50)).toThrow(
+  // Within MAX_PASSES a growing rule multiplies the length every pass; the cap stops it mid-pass.
+  it("throws once a replacement grows the output past MAX_OUTPUT_LENGTH", () => {
+    expect(() => applyWordfilters("a".repeat(1000), [{ src: "a", dst: "b".repeat(128) }])).toThrow(
       "wordfilter output exceeded the maximum length"
     );
     // Checked per replacement: one pass may not overshoot.
@@ -179,11 +153,6 @@ describe("applyWordfilters", () => {
       "wordfilter output exceeded the maximum length"
     );
     expect(applyWordfilters("aa", [{ src: "a", dst: "xxxxxxxx" }], 8, 16)).toBe("x".repeat(16));
-  });
-
-  it("never caps the output below the input's own length", () => {
-    const long = "y".repeat(DEFAULT_MAX_OUTPUT_LENGTH + 10);
-    expect(applyWordfilters(long, [{ src: "y", dst: "z" }])).toBe("z".repeat(long.length));
   });
 
   it("produces output the community accepts, containing no src", () => {

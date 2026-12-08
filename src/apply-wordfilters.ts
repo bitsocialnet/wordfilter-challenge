@@ -46,32 +46,28 @@ export const DEFAULT_FIELD_NAMES: readonly string[] = [
 ];
 
 /**
- * The default cap on the length of the text `applyWordfilters` produces, in UTF-16 code units. Far beyond
- * anything a publication can carry, so it never rejects legitimate text, but it stops a hostile rule set from
- * growing the text without bound before the pass limit is reached.
+ * The most rules a community may publish across all its `wordfilter/v1` challenges together. Part of the
+ * contract: a community MUST NOT publish more, and a client skips a community that does. A total rather than
+ * a per-challenge limit, because a client merges every challenge's rules and a hostile community could
+ * otherwise add challenges without end.
  */
-export const DEFAULT_MAX_OUTPUT_LENGTH = 1024 * 1024;
+export const MAX_RULES = 256;
 
 /**
- * The default cap on the total work `applyWordfilters` does: the sum, over every pass, of the text's length
- * plus {@link PASS_OVERHEAD}, times the number of rules, which is what a pass costs. Around 67 million character comparisons, a fraction
- * of a second.
- *
- * Work, not passes. The number of passes a text needs depends on the text (`ab -> a` on `"a" + "b".repeat(n)`
- * needs n passes, and a valid `c -> bbbb...` grows the text so it needs passes its input never counted), so
- * any pass limit tied to the input rejects legitimate text. A pass limit tied to the output instead rises as
- * fast as a text that grows every pass, which leaves only the length cap and quadratic work: a hostile rule
- * set would freeze the client for minutes. A work budget lets a settling text take as many passes as it
- * needs, stops a growing or cycling one quickly, and costs the same whether the text grows or not.
+ * The most passes a client makes before giving up. Part of the contract, so every client agrees on which
+ * texts can be posted: real rule sets settle in one pass, or two or three when replacements join up, and a
+ * text that has not settled by now is not published.
  */
-export const DEFAULT_MAX_WORK = 64 * 1024 * 1024;
+export const MAX_PASSES = 32;
 
 /**
- * What a pass costs per rule beyond the characters it scans, in the same units: the `replace` call itself.
- * Without it a short text that cycles (`x -> y -> z -> x`, from two challenges' rules merged) costs almost
- * nothing per pass and runs tens of millions of passes before the budget notices.
+ * The longest text a replacement may produce, in UTF-16 code units (`.length`). BSIP-4 forbids sending a
+ * pubsub message over 80,000 bytes, and a text's UTF-16 length never exceeds its UTF-8 byte length, so any
+ * text this cap stops could not have been published anyway. The point is the loop's memory, not the publication: within
+ * MAX_PASSES a hostile rule like `a -> <128 chars>` multiplies the length every pass, long before pkc-js sees
+ * the result.
  */
-export const PASS_OVERHEAD = 64;
+export const MAX_OUTPUT_LENGTH = 80_000;
 
 export const escapeRegExp = (str: string): string => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -116,10 +112,10 @@ const applyOnce = (text: string, rules: readonly CompiledRule[], maxLength: numb
  * community still rejects. Stable output contains no filtered word by definition, which is exactly what
  * the community checks for.
  *
- * @throws if the rules do not stabilise within `maxPasses` (unlimited by default) or within `maxWork` (see
- * {@link DEFAULT_MAX_WORK}), or the output grows past `maxLength`. These caps
- * exist to protect the client from a hostile rule set, not to define the contract: the community checks the
- * result and never sees the loop. A caller that catches the throw must not publish the text.
+ * @throws if the rules do not stabilise within `maxPasses` ({@link MAX_PASSES}), or a replacement grows the
+ * output past `maxLength` ({@link MAX_OUTPUT_LENGTH}). Both protect the client from a hostile rule set, and
+ * the pass limit is part of the contract so every client agrees on which texts can be posted. A caller that
+ * catches the throw must not publish the text.
  * `validateChallengeSettings` rejects the rule sets that loop forever within one challenge (no `dst` may
  * contain any `src`), but a client cannot know which implementation published the rules it is applying.
  *
@@ -131,17 +127,12 @@ const applyOnce = (text: string, rules: readonly CompiledRule[], maxLength: numb
 export function applyWordfilters(
   text: string,
   rules: readonly WordfilterRule[],
-  maxPasses: number = Infinity,
-  maxLength: number = Math.max(DEFAULT_MAX_OUTPUT_LENGTH, text.length),
-  // At least a few passes over the input, so an input past the default budget still gets filtered.
-  maxWork: number = Math.max(DEFAULT_MAX_WORK, 8 * text.length * rules.length)
+  maxPasses: number = MAX_PASSES,
+  maxLength: number = MAX_OUTPUT_LENGTH
 ): string {
   const compiled = rules.map(({ src, dst }) => ({ pattern: srcRegExp(src, "giu"), dst }));
   let out = text;
-  let work = 0;
   for (let pass = 0; pass < maxPasses; pass++) {
-    work += (out.length + PASS_OVERHEAD) * rules.length;
-    if (work > maxWork) break;
     const next = applyOnce(out, compiled, maxLength);
     if (next === out) return out;
     out = next;
