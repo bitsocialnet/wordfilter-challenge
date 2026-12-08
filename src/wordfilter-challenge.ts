@@ -222,18 +222,29 @@ const getChallenge = async ({
 // is, from the settings pkc-js passes the validator. A client merges all of them into one call, so limits and
 // loop checks have to see the whole community. Another challenge's unparseable rules count as none here; its
 // own validator rejects them. Undefined when called without a community.
-const communityRuleSets = (community: unknown): { challengeIndex: number; rules: WordfilterRule[] }[] | undefined => {
+const communityRuleSets = (
+  community: unknown
+): { challengeIndex: number; rules: WordfilterRule[]; fieldNames: string[] }[] | undefined => {
   const challenges = (community as { settings?: { challenges?: readonly CommunityChallengeSetting[] } } | undefined)
     ?.settings?.challenges;
   if (!Array.isArray(challenges)) return undefined;
   return challenges.flatMap((challenge, challengeIndex) => {
     const raw = challenge?.options?.[WORDFILTER_V1_RULES_OPTION];
     if (raw === undefined) return [];
+    let rules: WordfilterRule[];
     try {
-      return [{ challengeIndex, rules: parseRules(raw) }];
+      rules = parseRules(raw);
     } catch {
       return [];
     }
+    // Unparseable fieldNames: its own validator rejects them; assume the defaults here.
+    let fieldNames: string[];
+    try {
+      fieldNames = parseFieldNames(challenge.options?.[WORDFILTER_V1_FIELD_NAMES_OPTION]);
+    } catch {
+      fieldNames = [...DEFAULT_FIELD_NAMES];
+    }
+    return [{ challengeIndex, rules, fieldNames }];
   });
 };
 
@@ -318,8 +329,12 @@ const validateChallengeSettings = ({
   // The same check across challenges: the client merges them, so x -> y in one challenge and y -> x in
   // another loop as surely as within one. Both directions, because the other challenge may be another
   // implementation whose validator does not look at ours.
-  for (const { challengeIndex: otherIndex, rules: otherRules } of ruleSets ?? []) {
+  // Only challenges that share a field: a client merges rules per field, so rules on disjoint fields never
+  // meet and cannot loop.
+  const ownFieldNames = parseFieldNames(challengeSettings.options?.[WORDFILTER_V1_FIELD_NAMES_OPTION]);
+  for (const { challengeIndex: otherIndex, rules: otherRules, fieldNames: otherFieldNames } of ruleSets ?? []) {
     if (otherIndex === challengeIndex) continue;
+    if (!otherFieldNames.some((fieldName) => ownFieldNames.includes(fieldName))) continue;
     for (const own of rules) {
       for (const other of otherRules) {
         const [from, into] = containsSrc(own.dst, other.src)

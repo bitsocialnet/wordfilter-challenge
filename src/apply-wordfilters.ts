@@ -131,10 +131,11 @@ const applyOnce = (
  * ({@link MAX_REPLACEMENTS}) replacements in total. All three protect the client from a hostile rule set, and
  * the pass and replacement limits are part of the contract so every client agrees on which texts can be posted. A caller that
  * catches the throw must not publish the text.
- * `validateChallengeSettings` rejects the rule sets that loop forever within one challenge (no `dst` may
- * contain any `src`), but a client cannot know which implementation published the rules it is applying.
+ * `validateChallengeSettings` rejects the rule sets that loop forever (no `dst` may contain any `src` of a
+ * challenge covering the same field), but a client cannot know which implementation published the rules it is applying.
  *
- * Two challenges on the same community can undo each other, which no per-challenge validator can see.
+ * Two challenges on the same community can undo each other. This package's validator rejects that when both
+ * cover a field, but a client cannot rely on every implementation doing so.
  * The README's client snippet merges the rules of every challenge covering a field into one call so the
  * loop sees the interaction; the result is then either this throw or a fixed point one challenge still
  * rejects, and either way the board is misconfigured.

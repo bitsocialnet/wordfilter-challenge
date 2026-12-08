@@ -812,6 +812,32 @@ describe("validateChallengeSettings", () => {
     expect(() => validate([{ src: "z", dst: "w" }])).not.toThrow();
   });
 
+  // Clients merge rules per field, so challenges on disjoint fields never meet (review on #16).
+  it("allows a dst containing another challenge's src when the two cover no field in common", () => {
+    const names = buildSettings({
+      wordfilters: JSON.stringify([{ src: "admin", dst: "user" }]),
+      fieldNames: JSON.stringify(["comment.author.displayName"]),
+      publicOptions: [WORDFILTER_V1_RULES_OPTION, WORDFILTER_V1_FIELD_NAMES_OPTION]
+    });
+    const content = buildSettings({
+      wordfilters: JSON.stringify([{ src: "user", dst: "member" }]),
+      fieldNames: JSON.stringify(["comment.content"]),
+      publicOptions: [WORDFILTER_V1_RULES_OPTION, WORDFILTER_V1_FIELD_NAMES_OPTION]
+    });
+    const community = { settings: { challenges: [names, content] } };
+    expect(() => validateChallengeSettings({ challengeSettings: names, challengeIndex: 0, community })).not.toThrow();
+    expect(() => validateChallengeSettings({ challengeSettings: content, challengeIndex: 1, community })).not.toThrow();
+    // Sharing a field (here, through the defaults) brings the check back.
+    const defaults = buildSettings({ wordfilters: JSON.stringify([{ src: "user", dst: "member" }]) });
+    expect(() =>
+      validateChallengeSettings({
+        challengeSettings: names,
+        challengeIndex: 0,
+        community: { settings: { challenges: [names, defaults] } }
+      })
+    ).toThrow(/dst 'user' contains src 'user'/);
+  });
+
   it("rejects a src or dst longer than 128 characters", () => {
     const long = "a".repeat(129);
     expectRejected(
