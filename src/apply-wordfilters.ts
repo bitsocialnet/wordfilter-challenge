@@ -53,11 +53,16 @@ export const DEFAULT_FIELD_NAMES: readonly string[] = [
 export const DEFAULT_MAX_OUTPUT_LENGTH = 1024 * 1024;
 
 /**
- * The default pass limit for `text`. Scales with the input, because the number of passes a text needs depends
- * on the text: `ab -> a` on `"a" + "b".repeat(n)` needs n passes, one `b` at a time. A constant limit makes some
- * ordinary text impossible to post under a perfectly valid rule set.
+ * The default pass limit for a text of this length. It scales with the text because the number of passes a
+ * text needs depends on the text: `ab -> a` on `"a" + "b".repeat(n)` needs n passes, one `b` at a time, and a
+ * constant limit makes some ordinary text impossible to post under a perfectly valid rule set.
+ *
+ * `applyWordfilters` applies it to the longest text seen so far, not once to the input: a valid rule like
+ * `c -> bbbb...` grows the text, and the grown text needs passes the input never counted. A high-water mark
+ * rather than the current length, because a shrinking text would otherwise lose budget while still needing it.
+ * The output-length cap is what bounds the total.
  */
-export const defaultMaxPasses = (text: string): number => text.length + 8;
+export const defaultMaxPasses = (length: number): number => length + 8;
 
 export const escapeRegExp = (str: string): string => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -95,7 +100,8 @@ const applyOnce = (text: string, rules: readonly WordfilterRule[], maxLength: nu
  * community still rejects. Stable output contains no filtered word by definition, which is exactly what
  * the community checks for.
  *
- * @throws if the rules do not stabilise within `maxPasses`, or the output grows past `maxLength`. Both caps
+ * @throws if the rules do not stabilise within `maxPasses` (by default `defaultMaxPasses` of the longest
+ * text seen so far), or the output grows past `maxLength`. Both caps
  * exist to protect the client from a hostile rule set, not to define the contract: the community checks the
  * result and never sees the loop. A caller that catches the throw must not publish the text.
  * `validateChallengeSettings` rejects the rule sets that loop forever within one challenge (no `dst` may
@@ -109,14 +115,16 @@ const applyOnce = (text: string, rules: readonly WordfilterRule[], maxLength: nu
 export function applyWordfilters(
   text: string,
   rules: readonly WordfilterRule[],
-  maxPasses: number = defaultMaxPasses(text),
+  maxPasses?: number,
   maxLength: number = Math.max(DEFAULT_MAX_OUTPUT_LENGTH, text.length)
 ): string {
   let out = text;
-  for (let pass = 0; pass < maxPasses; pass++) {
+  let longest = text.length;
+  for (let pass = 0; pass < (maxPasses ?? defaultMaxPasses(longest)); pass++) {
     const next = applyOnce(out, rules, maxLength);
     if (next === out) return out;
     out = next;
+    longest = Math.max(longest, out.length);
   }
   throw new Error("wordfilter rules did not stabilise");
 }

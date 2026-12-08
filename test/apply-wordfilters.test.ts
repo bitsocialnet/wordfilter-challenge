@@ -87,9 +87,10 @@ describe("applyWordfilters", () => {
   });
 
   it("throws when the rules never stabilise", () => {
-    // The rule set validateChallengeSettings exists to reject: dst contains src.
+    // The rule set validateChallengeSettings exists to reject: dst contains src. The text grows every pass, so
+    // the pass limit grows with it and the length cap is what stops it.
     expect(() => applyWordfilters("lol", [{ src: "lol", dst: "lolol" }])).toThrow(
-      "wordfilter rules did not stabilise"
+      "wordfilter output exceeded the maximum length"
     );
   });
 
@@ -100,7 +101,9 @@ describe("applyWordfilters", () => {
       { src: "c", dst: "d" }
     ];
     expect(applyWordfilters("a", cascading, 2)).toBe("d");
-    expect(() => applyWordfilters("lol", [{ src: "lol", dst: "lolol" }], 1)).toThrow();
+    expect(() => applyWordfilters("lol", [{ src: "lol", dst: "lolol" }], 1)).toThrow(
+      "wordfilter rules did not stabilise"
+    );
   });
 
   it("folds case with Unicode simple case folding", () => {
@@ -116,7 +119,16 @@ describe("applyWordfilters", () => {
     const rules: WordfilterRule[] = [{ src: "ab", dst: "a" }];
     expect(applyWordfilters("a" + "b".repeat(20), rules)).toBe("a");
     expect(applyWordfilters("a" + "b".repeat(500), rules)).toBe("a");
-    expect(defaultMaxPasses("abc")).toBe(11);
+    expect(defaultMaxPasses(3)).toBe(11);
+  });
+
+  // A valid rule set can grow the text, and the grown text needs passes the input length never counted.
+  it("re-evaluates the default pass limit against the current output", () => {
+    expect(applyWordfilters("ac", [{ src: "ab", dst: "a" }, { src: "c", dst: "b".repeat(20) }])).toBe("a");
+    const doubling: WordfilterRule[] = [{ src: "ab", dst: "bba" }];
+    const out = applyWordfilters("aaaaab", doubling);
+    expect(containsSrc(out, "ab")).toBe(false);
+    expect(out).toBe(applyWordfilters("aaaaab", doubling, 10_000));
   });
 
   it("throws once the output grows past maxLength, before the pass limit", () => {
