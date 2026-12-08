@@ -132,16 +132,19 @@ const applyOnce = (text, rules, maxLength) =>
 export function applyWordfilters(
     text,
     rules,
-    maxPasses, // by default the longest text seen so far, plus 8
-    maxLength = Math.max(1024 * 1024, text.length)
+    maxPasses = Infinity,
+    maxLength = Math.max(1024 * 1024, text.length),
+    maxWork = Math.max(64 * 1024 * 1024, 8 * text.length * rules.length)
 ) {
     let out = text;
-    let longest = text.length;
-    for (let pass = 0; pass < (maxPasses ?? longest + 8); pass++) {
+    let work = 0;
+    for (let pass = 0; pass < maxPasses; pass++) {
+        // What a pass costs: every rule scans the whole text.
+        work += out.length * rules.length;
+        if (work > maxWork) break;
         const next = applyOnce(out, rules, maxLength);
         if (next === out) return out;
         out = next;
-        longest = Math.max(longest, out.length);
     }
     throw new Error("wordfilter rules did not stabilise");
 }
@@ -149,7 +152,7 @@ export function applyWordfilters(
 
 Stable output contains no filtered word by definition, which is exactly what the community checks for.
 
-The two limits protect your client from a community whose rules are built to keep it looping or to grow the text on every pass. They are not part of the contract: the community checks only the result. The pass limit scales with the text because the number of passes a text needs depends on the text: `ab → a` on `a` followed by twenty `b`s needs twenty passes, one `b` at a time, and a small fixed limit would make that text impossible to post. It follows the longest text seen so far, not just the input, because a valid rule can grow the text and the grown text needs passes of its own; the length cap bounds the total. If either limit throws, do not publish; show the author an error.
+The limits protect your client from a community whose rules are built to keep it looping or to grow the text on every pass, including two challenges whose rules are harmless apart and grow without end once merged. They are not part of the contract: the community checks only the result. They cap work and length, not passes, because the number of passes a text needs depends on the text: `ab → a` on `a` followed by twenty `b`s needs twenty passes, one `b` at a time, and a valid rule can grow the text so it needs passes its input never counted. A pass limit tied to the input rejects such text; one tied to the output rises as fast as a hostile text grows and leaves the work quadratic. A work budget lets settling text take the passes it needs and stops growing or cycling text in a fraction of a second. If a limit throws, do not publish; show the author an error.
 
 Copying that function is the expected path: your client sees the challenge through `community.challenges` and has no reason to depend on the package that produced it. If you do already bundle npm packages, the same function is exported as `applyWordfilters` from `@bitsocial/wordfilter-challenge`, with nothing from pkc-js behind it.
 
