@@ -21,7 +21,7 @@ export const WORDFILTER_V1_RULES_OPTION = "wordfilter/v1/rules";
 export const WORDFILTER_V1_FIELD_NAMES_OPTION = "wordfilter/v1/fieldNames";
 
 export interface WordfilterRule {
-  /** The literal string to look for. Never a regex, and matched case-insensitively. */
+  /** The literal string to look for. Never a regex, and matched under Unicode simple case folding. */
   src: string;
   /** What to replace it with. May be empty, which deletes the match. */
   dst: string;
@@ -45,15 +45,47 @@ export const DEFAULT_FIELD_NAMES: readonly string[] = [
   "vote.author.displayName"
 ];
 
-export const DEFAULT_MAX_PASSES = 8;
+/**
+ * The default cap on the length of the text `applyWordfilters` produces, in UTF-16 code units. Far beyond
+ * anything a publication can carry, so it never rejects legitimate text, but it stops a hostile rule set from
+ * growing the text without bound before the pass limit is reached.
+ */
+export const DEFAULT_MAX_OUTPUT_LENGTH = 1024 * 1024;
+
+/**
+ * The default pass limit for `text`. Scales with the input, because the number of passes a text needs depends
+ * on the text: `ab -> a` on `"a" + "b".repeat(n)` needs n passes, one `b` at a time. A constant limit makes some
+ * ordinary text impossible to post under a perfectly valid rule set.
+ */
+export const defaultMaxPasses = (text: string): number => text.length + 8;
 
 export const escapeRegExp = (str: string): string => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-const applyOnce = (text: string, rules: readonly WordfilterRule[]): string =>
-  rules.reduce(
-    (acc, { src, dst }) => acc.replace(new RegExp(escapeRegExp(src), "gi"), () => dst),
-    text
-  );
+// Case-insensitive means Unicode simple case folding, which is what the `u` + `i` flags give. The community
+// check and the client replacement must use the same comparison, or some text can never pass: under plain `i`
+// the client leaves the Kelvin sign alone while `toLowerCase()` turns it into `k` and the community rejects it.
+// Simple folding maps every character to exactly one character, so any language can reproduce it.
+const srcRegExp = (src: string, flags: "giu" | "iu"): RegExp => new RegExp(escapeRegExp(src), flags);
+
+/** Whether `text` contains `src`, compared literally under Unicode simple case folding. */
+export const containsSrc = (text: string, src: string): boolean => srcRegExp(src, "iu").test(text);
+
+/** Whether `a` and `b` are the same string under Unicode simple case folding. */
+export const equalsFolded = (a: string, b: string): boolean =>
+  new RegExp(`^${escapeRegExp(a)}$`, "iu").test(b);
+
+const applyOnce = (text: string, rules: readonly WordfilterRule[], maxLength: number): string =>
+  rules.reduce((acc, { src, dst }) => {
+    // Checked per replacement, not per pass: a single pass of `a -> <128 chars>` multiplies the length by 128.
+    let length = acc.length;
+    // The `() => dst` replacer, not a plain `dst`: `String.replace` reads `$&` and friends out of a string
+    // replacement, and rules are literal on both sides.
+    return acc.replace(srcRegExp(src, "giu"), (match) => {
+      length += dst.length - match.length;
+      if (length > maxLength) throw new Error("wordfilter output exceeded the maximum length");
+      return dst;
+    });
+  }, text);
 
 /**
  * Apply `rules` to `text` until the output stops changing.
@@ -63,9 +95,11 @@ const applyOnce = (text: string, rules: readonly WordfilterRule[]): string =>
  * community still rejects. Stable output contains no filtered word by definition, which is exactly what
  * the community checks for.
  *
- * @throws if the rules never stabilise. `validateChallengeSettings` rejects the rule sets that can cause
- * this within one challenge (no `dst` may contain any `src`), so a single challenge configured through
- * pkc-js 0.0.85+ cannot produce one, but a client should still not spin forever on a hostile record.
+ * @throws if the rules do not stabilise within `maxPasses`, or the output grows past `maxLength`. Both caps
+ * exist to protect the client from a hostile rule set, not to define the contract: the community checks the
+ * result and never sees the loop. A caller that catches the throw must not publish the text.
+ * `validateChallengeSettings` rejects the rule sets that loop forever within one challenge (no `dst` may
+ * contain any `src`), but a client cannot know which implementation published the rules it is applying.
  *
  * Two challenges on the same community can undo each other, which no per-challenge validator can see.
  * The README's client snippet merges the rules of every challenge covering a field into one call so the
@@ -75,11 +109,12 @@ const applyOnce = (text: string, rules: readonly WordfilterRule[]): string =>
 export function applyWordfilters(
   text: string,
   rules: readonly WordfilterRule[],
-  maxPasses: number = DEFAULT_MAX_PASSES
+  maxPasses: number = defaultMaxPasses(text),
+  maxLength: number = Math.max(DEFAULT_MAX_OUTPUT_LENGTH, text.length)
 ): string {
   let out = text;
   for (let pass = 0; pass < maxPasses; pass++) {
-    const next = applyOnce(out, rules);
+    const next = applyOnce(out, rules, maxLength);
     if (next === out) return out;
     out = next;
   }

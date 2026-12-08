@@ -63,7 +63,11 @@ This is the section that matters if you are building a frontend that publishes t
 Collect the rules from every challenge on the community that publishes `wordfilter/v1/rules`, in challenge order. A community may have more than one.
 
 ```js
-const isRule = (rule) => typeof rule?.src === "string" && typeof rule?.dst === "string";
+const isRule = (rule) => typeof rule?.src === "string" && rule.src !== "" && typeof rule?.dst === "string";
+// escapeRegExp is defined in step 2.
+const containsSrc = (text, src) => new RegExp(escapeRegExp(src), "iu").test(text);
+// A rule set where a replacement is itself filtered can never be satisfied, so it is malformed too.
+const replacementIsFiltered = (rules) => rules.some(({ dst }) => rules.some(({ src }) => containsSrc(dst, src)));
 const isFieldName = (name) => typeof name === "string";
 
 function getWordfilterConfigs(community) {
@@ -85,7 +89,7 @@ function getWordfilterConfigs(community) {
                       ];
                 // JSON.parse is happy to hand back null, an object or an array of numbers, and
                 // applyWordfilters would throw on any of them. Treat the wrong shape like bad JSON.
-                if (!Array.isArray(rules) || !rules.every(isRule)) return undefined;
+                if (!Array.isArray(rules) || !rules.every(isRule) || replacementIsFiltered(rules)) return undefined;
                 if (!Array.isArray(fieldNames) || !fieldNames.every(isFieldName)) return undefined;
                 return { rules, fieldNames };
             } catch {
@@ -111,15 +115,29 @@ Loop until the output is stable:
 ```js
 const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+// "giu", not "gi": case-insensitive means Unicode simple case folding, the same comparison the community
+// uses. Under plain "gi" the Kelvin sign is not a k, the community says it is, and the post can never pass.
 // The `() => dst` replacer, not a plain `dst`: `String.replace` reads `$&` and friends out of a string
 // replacement, and rules are literal on both sides.
-const applyOnce = (text, rules) =>
-    rules.reduce((acc, { src, dst }) => acc.replace(new RegExp(escapeRegExp(src), "gi"), () => dst), text);
+const applyOnce = (text, rules, maxLength) =>
+    rules.reduce((acc, { src, dst }) => {
+        let length = acc.length;
+        return acc.replace(new RegExp(escapeRegExp(src), "giu"), (match) => {
+            length += dst.length - match.length;
+            if (length > maxLength) throw new Error("wordfilter output exceeded the maximum length");
+            return dst;
+        });
+    }, text);
 
-export function applyWordfilters(text, rules, maxPasses = 8) {
+export function applyWordfilters(
+    text,
+    rules,
+    maxPasses = text.length + 8,
+    maxLength = Math.max(1024 * 1024, text.length)
+) {
     let out = text;
     for (let pass = 0; pass < maxPasses; pass++) {
-        const next = applyOnce(out, rules);
+        const next = applyOnce(out, rules, maxLength);
         if (next === out) return out;
         out = next;
     }
@@ -128,6 +146,8 @@ export function applyWordfilters(text, rules, maxPasses = 8) {
 ```
 
 Stable output contains no filtered word by definition, which is exactly what the community checks for.
+
+The two limits protect your client from a community whose rules are built to keep it looping or to grow the text on every pass. They are not part of the contract: the community checks only the result. The pass limit scales with the input because the number of passes a text needs depends on the text: `ab → a` on `a` followed by twenty `b`s needs twenty passes, one `b` at a time, and a small fixed limit would make that text impossible to post. If either limit throws, do not publish; show the author an error.
 
 Copying that function is the expected path: your client sees the challenge through `community.challenges` and has no reason to depend on the package that produced it. If you do already bundle npm packages, the same function is exported as `applyWordfilters` from `@bitsocial/wordfilter-challenge`, with nothing from pkc-js behind it.
 
@@ -319,9 +339,9 @@ An option has to be public when a client cannot satisfy the challenge without re
 - more than 64 rules, or a `src` or `dst` longer than 128 characters
 - `wordfilter/v1/fieldNames`, when set, unparseable, not an array of non-empty strings, containing a path whose first segment is not a publication type (`comment`, `vote`, `commentEdit`, `commentModeration`, `communityEdit`), or missing from `publicOptions`
 
-The `src === dst`, duplicate `src` and `dst`-contains-`src` checks all compare case-insensitively, because matching is case-insensitive: `{src: "LOL", dst: "lol"}` replaces nothing just as surely as `{src: "lol", dst: "lol"}` does.
+The `src === dst`, duplicate `src` and `dst`-contains-`src` checks all compare under Unicode simple case folding, because matching does: `{src: "LOL", dst: "lol"}` replaces nothing just as surely as `{src: "lol", dst: "lol"}` does.
 
-The `dst` containing `src` rule is what guarantees the client's loop terminates. Without it a rule like `lol` becomes `lolol` produces output that always contains a filtered word, making every post permanently unpublishable.
+The `dst` containing `src` rule is what keeps the client's loop from running forever. Without it a rule like `lol` becomes `lolol` produces output that always contains a filtered word, making every post permanently unpublishable.
 
 ### Logs
 
@@ -362,7 +382,7 @@ Clients written against 0.1.x need the same rename in whatever they copied from 
 ## Matching semantics
 
 - **Literal, never regex.** vichan supports arbitrary PCRE, but only because its config is a server-local file the operator wrote. Here the rules ship inside a signed record that every browser client downloads and executes, so patterns are literal strings.
-- **Case-insensitive**, following vichan's `str_ireplace`. `cloud`, `Cloud`, and `CLOUD` are all replaced. Casing is not preserved: all three become `butt`.
+- **Case-insensitive**, following vichan's `str_ireplace`. `cloud`, `Cloud`, and `CLOUD` are all replaced. Casing is not preserved: all three become `butt`. Case-insensitive means [Unicode simple case folding](https://www.unicode.org/Public/UCD/latest/ucd/CaseFolding.txt) (statuses C and S), on both sides: the `u` and `i` regex flags in JavaScript. It maps each character to exactly one character, so the Kelvin sign `K` matches `k`, while `İ` (U+0130), which only has a full folding, matches nothing but itself. The client and the community must use the same comparison, or some text can never pass ([#14](https://github.com/bitsocialnet/wordfilter-challenge/issues/14)).
 - **Cascading in array order**, and rules from multiple wordfilter challenges compose in challenge order.
 - **Absent fields pass cleanly.** A vote has no `content`, and that is not a failure. (`publication-match` treats a missing property as a failure, which would reject every vote. Do not copy that.)
 

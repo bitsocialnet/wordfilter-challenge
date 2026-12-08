@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { applyWordfilters, escapeRegExp, type WordfilterRule } from "../src/apply-wordfilters.js";
+import {
+  applyWordfilters,
+  containsSrc,
+  DEFAULT_MAX_OUTPUT_LENGTH,
+  defaultMaxPasses,
+  escapeRegExp,
+  type WordfilterRule
+} from "../src/apply-wordfilters.js";
 
 describe("escapeRegExp", () => {
   it("escapes regex metacharacters so rules stay literal", () => {
@@ -96,10 +103,43 @@ describe("applyWordfilters", () => {
     expect(() => applyWordfilters("lol", [{ src: "lol", dst: "lolol" }], 1)).toThrow();
   });
 
+  it("folds case with Unicode simple case folding", () => {
+    // KELVIN SIGN folds to k: a plain `i` regex left it alone (issue #14).
+    expect(applyWordfilters("\u212Aat", [{ src: "kat", dst: "dog" }])).toBe("dog");
+    expect(applyWordfilters("\u017Fpam", [{ src: "spam", dst: "ham" }])).toBe("ham");
+    // LATIN CAPITAL I WITH DOT has no simple folding, so it is not an i.
+    expect(applyWordfilters("\u0130stanbul", [{ src: "i", dst: "1" }])).toBe("\u0130stanbul");
+  });
+
+  // Issue #15: a text can need more passes than any constant, under a valid rule set.
+  it("scales the default pass limit with the input", () => {
+    const rules: WordfilterRule[] = [{ src: "ab", dst: "a" }];
+    expect(applyWordfilters("a" + "b".repeat(20), rules)).toBe("a");
+    expect(applyWordfilters("a" + "b".repeat(500), rules)).toBe("a");
+    expect(defaultMaxPasses("abc")).toBe(11);
+  });
+
+  it("throws once the output grows past maxLength, before the pass limit", () => {
+    const growing: WordfilterRule[] = [{ src: "lol", dst: "lolol" }];
+    expect(() => applyWordfilters("lol", growing, 1_000_000, 50)).toThrow(
+      "wordfilter output exceeded the maximum length"
+    );
+    // Checked per replacement: one pass may not overshoot.
+    expect(() => applyWordfilters("aaaa", [{ src: "a", dst: "xxxxxxxx" }], 8, 20)).toThrow(
+      "wordfilter output exceeded the maximum length"
+    );
+    expect(applyWordfilters("aa", [{ src: "a", dst: "xxxxxxxx" }], 8, 16)).toBe("x".repeat(16));
+  });
+
+  it("never caps the output below the input's own length", () => {
+    const long = "y".repeat(DEFAULT_MAX_OUTPUT_LENGTH + 10);
+    expect(applyWordfilters(long, [{ src: "y", dst: "z" }])).toBe("z".repeat(long.length));
+  });
+
   it("produces output the community accepts, containing no src", () => {
     const filtered = applyWordfilters("Cloud is cloud", rules);
     for (const { src } of rules) {
-      expect(filtered.toLowerCase()).not.toContain(src.toLowerCase());
+      expect(containsSrc(filtered, src)).toBe(false);
     }
   });
 });

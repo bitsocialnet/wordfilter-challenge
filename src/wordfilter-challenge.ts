@@ -7,7 +7,9 @@ import type {
   PublicationWithCommunityAuthorFromDecryptedChallengeRequest
 } from "./types.js";
 import {
+  containsSrc,
   DEFAULT_FIELD_NAMES,
+  equalsFolded,
   WORDFILTER_V1_FIELD_NAMES_OPTION,
   WORDFILTER_V1_RULES_OPTION,
   type WordfilterRule
@@ -198,9 +200,10 @@ const getChallenge = async ({
       continue;
     }
 
-    const lowerCasedValue = value.toLowerCase();
+    // The same comparison the client's replacement uses (Unicode simple case folding). `toLowerCase()` here
+    // once rejected text no client could fix: it maps the Kelvin sign to `k`, which a plain `i` regex does not.
     for (const [ruleIndex, rule] of rules.entries()) {
-      if (lowerCasedValue.includes(rule.src.toLowerCase())) {
+      if (containsSrc(value, rule.src)) {
         // Every RPC client of the node can read this log, so it names the rule, which is public by
         // requirement, and never the field's value. Arguments rather than a template, because the first
         // argument is a format string and an owner's src may contain a `%`.
@@ -234,8 +237,6 @@ const validateChallengeSettings = ({
     throw new Error(`${WORDFILTER_V1_RULES_OPTION} has ${rules.length} rules, the maximum is ${MAX_RULES}`);
   }
 
-  const seenSources = new Map<string, number>();
-
   for (const [index, { src, dst }] of rules.entries()) {
     if (!src) {
       throw new Error(`${WORDFILTER_V1_RULES_OPTION}[${index}].src must not be empty`);
@@ -251,28 +252,27 @@ const validateChallengeSettings = ({
       );
     }
 
-    // Matching is case-insensitive, so "AB" and "ab" are the same rule and the same no-op.
-    const lowerCasedSrc = src.toLowerCase();
-    if (lowerCasedSrc === dst.toLowerCase()) {
+    // Matching uses Unicode simple case folding, so "AB" and "ab" are the same rule and the same no-op.
+    if (equalsFolded(src, dst)) {
       throw new Error(`${WORDFILTER_V1_RULES_OPTION}[${index}].src and dst are both '${src}', which replaces nothing`);
     }
 
-    const firstIndex = seenSources.get(lowerCasedSrc);
-    if (firstIndex !== undefined) {
+    // Pairwise rather than a Map keyed on a folded string: JavaScript has no simple-case-folding function,
+    // and the regex comparison is the one that has to agree with the client. At most MAX_RULES squared.
+    const firstIndex = rules.findIndex((other, otherIndex) => otherIndex < index && equalsFolded(other.src, src));
+    if (firstIndex !== -1) {
       throw new Error(
         `${WORDFILTER_V1_RULES_OPTION}[${index}].src ('${src}') is already the src of rule ${firstIndex}: the second rule can never match`
       );
     }
-    seenSources.set(lowerCasedSrc, index);
   }
 
-  // The rule that guarantees the client's replacement loop terminates. Without it a rule like
+  // The rule that keeps the client's replacement loop from running forever. Without it a rule like
   // lol -> lolol produces output that always contains a filtered word, making every post permanently
   // unpublishable. Cross-rule, because rule A's dst is fed to rule B on the next pass.
   for (const [index, { dst }] of rules.entries()) {
-    const lowerCasedDst = dst.toLowerCase();
     for (const [otherIndex, { src }] of rules.entries()) {
-      if (lowerCasedDst.includes(src.toLowerCase())) {
+      if (containsSrc(dst, src)) {
         throw new Error(
           `${WORDFILTER_V1_RULES_OPTION}[${index}].dst ('${dst}') contains rule ${otherIndex}'s src ('${src}'): the replacement would itself be filtered, so no text could ever pass`
         );

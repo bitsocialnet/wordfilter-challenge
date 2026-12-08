@@ -214,6 +214,38 @@ describe("getChallenge", () => {
     }
   });
 
+  // Issue #14: the community and the client must agree on case-insensitivity, or some text can never pass.
+  // Both use Unicode simple case folding.
+  describe("case folding agrees with the client", () => {
+    const cases: { rules: WordfilterRule[]; content: string }[] = [
+      // KELVIN SIGN folds to k. toLowerCase() agreed, a plain `i` regex did not: rejected, unfixable.
+      { rules: [{ src: "kat", dst: "dog" }], content: "a \u212Aat sat" },
+      // LATIN CAPITAL I WITH DOT has no simple folding. toLowerCase() made it "i" + U+0307 and rejected it,
+      // while no client regex could replace it.
+      { rules: [{ src: "i", dst: "1" }], content: "\u0130stanbul" },
+      // LONG S folds to s.
+      { rules: [{ src: "spam", dst: "ham" }], content: "\u017Fpam" },
+      { rules: [{ src: "\u03C3", dst: "s" }], content: "\u03A3\u03C3\u03C2" }
+    ];
+
+    for (const { rules, content } of cases) {
+      it(`accepts the client's output for ${JSON.stringify(content)} under ${JSON.stringify(rules)}`, async () => {
+        expect(await runWithRules({ content: applyWordfilters(content, rules) }, rules)).toEqual({ success: true });
+      });
+    }
+
+    it("rejects the Kelvin sign spelling of a filtered word", async () => {
+      expect(await runWithRules({ content: "\u212Aat" }, [{ src: "kat", dst: "dog" }])).toEqual({
+        success: false,
+        error: DEFAULT_ERROR
+      });
+    });
+
+    it("accepts a dotted capital I that does not fold to i", async () => {
+      expect(await runWithRules({ content: "\u0130stanbul" }, [{ src: "i", dst: "1" }])).toEqual({ success: true });
+    });
+  });
+
   it("matches a filtered word inside a larger word", async () => {
     const result = await runWithRules({ content: "cloudflare" });
     expect(result).toEqual({ success: false, error: DEFAULT_ERROR });
@@ -685,6 +717,29 @@ describe("validateChallengeSettings", () => {
       }),
       /is already the src of rule 0/
     );
+  });
+
+  it("compares src and dst under Unicode simple case folding", () => {
+    // KELVIN SIGN folds to k.
+    expectRejected(
+      buildSettings({ wordfilters: JSON.stringify([{ src: "k", dst: "\u212A" }]) }),
+      /replaces nothing/
+    );
+    expectRejected(
+      buildSettings({
+        wordfilters: JSON.stringify([
+          { src: "k", dst: "x" },
+          { src: "\u212A", dst: "y" }
+        ])
+      }),
+      /is already the src of rule 0/
+    );
+    expectRejected(
+      buildSettings({ wordfilters: JSON.stringify([{ src: "k", dst: "o\u212A" }]) }),
+      /contains rule 0's src/
+    );
+    // "i" + U+0307 is what toLowerCase() makes of U+0130, but under simple folding they differ.
+    expectValid(buildSettings({ wordfilters: JSON.stringify([{ src: "i", dst: "\u0130" }]) }));
   });
 
   it("rejects a dst containing its own src, the rule that keeps the client loop terminating", () => {
