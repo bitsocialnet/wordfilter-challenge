@@ -145,6 +145,19 @@ describe("applyWordfilters", () => {
     );
   });
 
+  // Review on #16: counting only scanned characters let a one-character cycle run ~22M passes (~20 s).
+  it("stops a short cycling text quickly, charging each pass a fixed cost per rule", () => {
+    // Challenge A: x -> y. Challenge B: z -> x, y -> z. Each valid alone; merged, "x" cycles x -> y -> z -> x.
+    const merged: WordfilterRule[] = [
+      { src: "x", dst: "y" },
+      { src: "z", dst: "x" },
+      { src: "y", dst: "z" }
+    ];
+    const started = Date.now();
+    expect(() => applyWordfilters("x", merged)).toThrow("wordfilter rules did not stabilise");
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
   it("gives an input past the default work budget a few passes", () => {
     // One pass over 600,000 characters with 128 rules is already past the default budget.
     const rules: WordfilterRule[] = [

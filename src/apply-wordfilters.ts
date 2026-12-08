@@ -54,7 +54,7 @@ export const DEFAULT_MAX_OUTPUT_LENGTH = 1024 * 1024;
 
 /**
  * The default cap on the total work `applyWordfilters` does: the sum, over every pass, of the text's length
- * times the number of rules, which is what a pass costs. Around 67 million character comparisons, a fraction
+ * plus {@link PASS_OVERHEAD}, times the number of rules, which is what a pass costs. Around 67 million character comparisons, a fraction
  * of a second.
  *
  * Work, not passes. The number of passes a text needs depends on the text (`ab -> a` on `"a" + "b".repeat(n)`
@@ -65,6 +65,13 @@ export const DEFAULT_MAX_OUTPUT_LENGTH = 1024 * 1024;
  * needs, stops a growing or cycling one quickly, and costs the same whether the text grows or not.
  */
 export const DEFAULT_MAX_WORK = 64 * 1024 * 1024;
+
+/**
+ * What a pass costs per rule beyond the characters it scans, in the same units: the `replace` call itself.
+ * Without it a short text that cycles (`x -> y -> z -> x`, from two challenges' rules merged) costs almost
+ * nothing per pass and runs tens of millions of passes before the budget notices.
+ */
+export const PASS_OVERHEAD = 64;
 
 export const escapeRegExp = (str: string): string => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -81,13 +88,20 @@ export const containsSrc = (text: string, src: string): boolean => srcRegExp(src
 export const equalsFolded = (a: string, b: string): boolean =>
   new RegExp(`^${escapeRegExp(a)}$`, "iu").test(b);
 
-const applyOnce = (text: string, rules: readonly WordfilterRule[], maxLength: number): string =>
-  rules.reduce((acc, { src, dst }) => {
+interface CompiledRule {
+  pattern: RegExp;
+  dst: string;
+}
+
+// `String.replace` with a global regex starts at 0 and resets `lastIndex`, so one compiled pattern per rule is
+// safe to reuse across passes, and building it once keeps the fixed cost of a pass down.
+const applyOnce = (text: string, rules: readonly CompiledRule[], maxLength: number): string =>
+  rules.reduce((acc, { pattern, dst }) => {
     // Checked per replacement, not per pass: a single pass of `a -> <128 chars>` multiplies the length by 128.
     let length = acc.length;
     // The `() => dst` replacer, not a plain `dst`: `String.replace` reads `$&` and friends out of a string
     // replacement, and rules are literal on both sides.
-    return acc.replace(srcRegExp(src, "giu"), (match) => {
+    return acc.replace(pattern, (match) => {
       length += dst.length - match.length;
       if (length > maxLength) throw new Error("wordfilter output exceeded the maximum length");
       return dst;
@@ -122,12 +136,13 @@ export function applyWordfilters(
   // At least a few passes over the input, so an input past the default budget still gets filtered.
   maxWork: number = Math.max(DEFAULT_MAX_WORK, 8 * text.length * rules.length)
 ): string {
+  const compiled = rules.map(({ src, dst }) => ({ pattern: srcRegExp(src, "giu"), dst }));
   let out = text;
   let work = 0;
   for (let pass = 0; pass < maxPasses; pass++) {
-    work += out.length * rules.length;
+    work += (out.length + PASS_OVERHEAD) * rules.length;
     if (work > maxWork) break;
-    const next = applyOnce(out, rules, maxLength);
+    const next = applyOnce(out, compiled, maxLength);
     if (next === out) return out;
     out = next;
   }
