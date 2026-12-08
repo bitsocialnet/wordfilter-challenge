@@ -123,7 +123,7 @@ describe("applyWordfilters", () => {
   });
 
   // A valid rule set can grow the text, and the grown text needs passes the input length never counted.
-  it("re-evaluates the default pass limit against the current output", () => {
+  it("sizes the default pass limit from the longest text seen, not the input", () => {
     expect(applyWordfilters("ac", [{ src: "ab", dst: "a" }, { src: "c", dst: "b".repeat(20) }])).toBe("a");
     const doubling: WordfilterRule[] = [{ src: "ab", dst: "bba" }];
     const out = applyWordfilters("aaaaab", doubling);
