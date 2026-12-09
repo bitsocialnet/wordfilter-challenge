@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.5.0](https://github.com/bitsocialnet/wordfilter-challenge/compare/v0.4.0...v0.5.0) (2026-12-09)
+
+### ⚠ BREAKING CHANGES
+
+* DEFAULT_MAX_PASSES is removed; MAX_RULES (256),
+MAX_PASSES (32), MAX_OUTPUT_LENGTH (80,000) and MAX_REPLACEMENTS
+(250,000) are added. applyWordfilters takes (text, rules, maxPasses,
+maxLength, maxReplacements). Validation now rejects a community whose
+wordfilter challenges publish more than 256 rules in total, and accepts
+a single challenge with 65 to 256 rules.
+
+### Bug Fixes
+
+* case-fold with Unicode simple folding on both sides, fixed contract limits ([#16](https://github.com/bitsocialnet/wordfilter-challenge/issues/16)) ([3ef8286](https://github.com/bitsocialnet/wordfilter-challenge/commit/3ef82866cb1ce96e217b9e33dcdd6d918fd7e85e)), closes [#14](https://github.com/bitsocialnet/wordfilter-challenge/issues/14) [#15](https://github.com/bitsocialnet/wordfilter-challenge/issues/15)
+
 ## [0.4.0](https://github.com/bitsocialnet/wordfilter-challenge/compare/v0.3.3...v0.4.0) (2026-12-03)
 
 ### ⚠ BREAKING CHANGES
