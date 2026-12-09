@@ -6,6 +6,7 @@ import {
   MAX_PASSES,
   MAX_REPLACEMENTS,
   escapeRegExp,
+  utf8Length,
   type WordfilterRule
 } from "../src/apply-wordfilters.js";
 
@@ -152,7 +153,8 @@ describe("applyWordfilters", () => {
     const cycle: WordfilterRule[] = symbols.map((src, index) => ({ src, dst: symbols[(index + 1) % 256]! }));
     const interleaved = Array.from({ length: 128 }, (_, index) => [cycle[index]!, cycle[index + 128]!]).flat();
     const started = Date.now();
-    expect(() => applyWordfilters(symbols[0]!.repeat(MAX_OUTPUT_LENGTH), interleaved)).toThrow(
+    // Each symbol is 3 UTF-8 bytes, so this is the longest text of them the length limit lets through.
+    expect(() => applyWordfilters(symbols[0]!.repeat(Math.floor(MAX_OUTPUT_LENGTH / 3)), interleaved)).toThrow(
       "wordfilter rules made too many replacements"
     );
     expect(Date.now() - started).toBeLessThan(2_000);
@@ -184,6 +186,34 @@ describe("applyWordfilters", () => {
       "wordfilter output exceeded the maximum length"
     );
     expect(applyWordfilters("aa", [{ src: "a", dst: "xxxxxxxx" }], 8, 16)).toBe("x".repeat(16));
+  });
+
+  // The length limit is in UTF-8 bytes, the unit every BSIP measures in, not UTF-16 code units.
+  it("measures the length limit in UTF-8 bytes", () => {
+    // é is 2 bytes, 🙂 is 4 (and 2 UTF-16 units).
+    expect(applyWordfilters("aa", [{ src: "a", dst: "é".repeat(8) }], 8, 32)).toBe("é".repeat(16));
+    expect(() => applyWordfilters("aa", [{ src: "a", dst: "é".repeat(8) }], 8, 31)).toThrow(
+      "wordfilter output exceeded the maximum length"
+    );
+    expect(applyWordfilters("ab", [{ src: "a", dst: "🙂" }], 8, 5)).toBe("🙂b");
+    expect(() => applyWordfilters("ab", [{ src: "a", dst: "🙂" }], 8, 4)).toThrow(
+      "wordfilter output exceeded the maximum length"
+    );
+    // 26,667 three-byte characters are 80,001 bytes, though only 26,667 UTF-16 units.
+    expect(() => applyWordfilters("一".repeat(26_666) + "x", [{ src: "x", dst: "二" }])).toThrow(
+      "wordfilter output exceeded the maximum length"
+    );
+    // Shrinking a multi-byte match is counted too: 3 bytes out, 1 in, so 6 bytes become 4, then 2.
+    expect(applyWordfilters("一一", [{ src: "一", dst: "a" }], 8, 4)).toBe("aa");
+    expect(() => applyWordfilters("一一", [{ src: "一", dst: "a" }], 8, 3)).toThrow(
+      "wordfilter output exceeded the maximum length"
+    );
+  });
+
+  it("counts UTF-8 bytes exactly as Buffer.byteLength does", () => {
+    for (const text of ["", "abc", "é", "一", "🙂", "a🙂é一", "\uD800", "x\uDC00y", "\uD83D\uD83D\uDE42"]) {
+      expect(utf8Length(text)).toBe(Buffer.byteLength(text, "utf8"));
+    }
   });
 
   it("produces output the community accepts, containing no src", () => {

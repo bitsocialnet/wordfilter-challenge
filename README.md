@@ -120,35 +120,56 @@ Loop until the output is stable:
 ```js
 const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+// UTF-8 byte length, the unit every BSIP measures lengths in. Same as Buffer.byteLength(text, "utf8").
+const utf8Length = (text) => {
+    let bytes = 0;
+    for (let i = 0; i < text.length; i++) {
+        const unit = text.charCodeAt(i);
+        if (unit < 0x80) bytes += 1;
+        else if (unit < 0x800) bytes += 2;
+        else if (unit >= 0xd800 && unit < 0xdc00 && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+            bytes += 4;
+            i++;
+        } else bytes += 3;
+    }
+    return bytes;
+};
+
 // "giu", not "gi": case-insensitive means Unicode simple case folding, the same comparison the community
 // uses. Under plain "gi" the Kelvin sign is not a k, the community says it is, and the post can never pass.
 // The `() => dst` replacer, not a plain `dst`: `String.replace` reads `$&` and friends out of a string
 // replacement, and rules are literal on both sides.
-const applyOnce = (text, compiled, maxLength, budget) =>
-    compiled.reduce((acc, { pattern, dst }) => {
-        let length = acc.length;
-        return acc.replace(pattern, (match) => {
-            length += dst.length - match.length;
-            if (length > maxLength) throw new Error("wordfilter output exceeded the maximum length");
-            if (--budget.replacementsLeft < 0) throw new Error("wordfilter rules made too many replacements");
-            return dst;
-        });
-    }, text);
+// state.bytes is kept up to date by each replacement's difference, so the text is never recounted.
+const applyOnce = (text, compiled, maxLength, state) =>
+    compiled.reduce(
+        (acc, { pattern, dst, dstBytes }) =>
+            acc.replace(pattern, (match) => {
+                state.bytes += dstBytes - utf8Length(match);
+                if (state.bytes > maxLength) throw new Error("wordfilter output exceeded the maximum length");
+                if (--state.replacementsLeft < 0) throw new Error("wordfilter rules made too many replacements");
+                return dst;
+            }),
+        text
+    );
 
 export function applyWordfilters(
     text,
     rules,
     maxPasses = 32,
-    // BSIP-4 caps a pubsub message at 80,000 bytes, and .length never exceeds a text's UTF-8 bytes.
+    // In UTF-8 bytes: BSIP-4 caps a pubsub message at 80,000 bytes.
     maxLength = 80_000,
     maxReplacements = 250_000
 ) {
     // Compiled once: a global regex used by `replace` starts at 0 every time, so it is safe to reuse.
-    const compiled = rules.map(({ src, dst }) => ({ pattern: new RegExp(escapeRegExp(src), "giu"), dst }));
-    const budget = { replacementsLeft: maxReplacements };
+    const compiled = rules.map(({ src, dst }) => ({
+        pattern: new RegExp(escapeRegExp(src), "giu"),
+        dst,
+        dstBytes: utf8Length(dst)
+    }));
+    const state = { bytes: utf8Length(text), replacementsLeft: maxReplacements };
     let out = text;
     for (let pass = 0; pass < maxPasses; pass++) {
-        const next = applyOnce(out, compiled, maxLength, budget);
+        const next = applyOnce(out, compiled, maxLength, state);
         if (next === out) return out;
         out = next;
     }
@@ -158,7 +179,7 @@ export function applyWordfilters(
 
 Stable output contains no filtered word by definition, which is exactly what the community checks for.
 
-The limits protect your client from a community whose rules are built to keep it looping or to grow the text on every pass, including challenges whose rules are harmless apart and grow or cycle without end once merged. The 32-pass and 250,000-replacement limits are part of the contract, so every client agrees on which texts can be posted: real rule sets settle in one pass, or two or three when replacements join up, and even rewriting every character of the largest possible post three times is only 240,000 replacements. The replacement limit is what bounds a cycle: 256 one-character rules arranged so each pass rewrites every character 128 times would otherwise cost 32 × 128 × 80,000 replacements, about 15 seconds. The length limit exists for the loop's memory, since a growing rule can multiply the text on every pass long before pkc-js checks the publication's size; any text it stops is too big to send anyway. Measured worst case with all three: about 20 ms of replacing, plus about 65 ms for 256 rules to scan 80,000 characters 32 times. If a limit throws, do not publish; show the author an error.
+The limits protect your client from a community whose rules are built to keep it looping or to grow the text on every pass, including challenges whose rules are harmless apart and grow or cycle without end once merged. The 32-pass and 250,000-replacement limits are part of the contract, so every client agrees on which texts can be posted: real rule sets settle in one pass, or two or three when replacements join up, and even rewriting every character of the largest possible post three times is only 240,000 replacements. The replacement limit is what bounds a cycle: 256 one-character rules arranged so each pass rewrites every character 128 times would otherwise cost 32 × 128 × 80,000 replacements, about 15 seconds. The length limit is in UTF-8 bytes, the unit every BSIP measures lengths in, and exists for the loop's memory, since a growing rule can multiply the text on every pass long before pkc-js checks the publication's size; any text it stops is too big to send anyway. Measured worst case with all three: about 20 ms of replacing, plus about 65 ms for 256 rules to scan 80,000 characters 32 times. If a limit throws, do not publish; show the author an error.
 
 Copying that function is the expected path: your client sees the challenge through `community.challenges` and has no reason to depend on the package that produced it. If you do already bundle npm packages, the same function is exported as `applyWordfilters` from `@bitsocial/wordfilter-challenge`, with nothing from pkc-js behind it.
 
