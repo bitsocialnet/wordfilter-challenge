@@ -214,6 +214,38 @@ describe("getChallenge", () => {
     }
   });
 
+  // Issue #14: the community and the client must agree on case-insensitivity, or some text can never pass.
+  // Both use Unicode simple case folding.
+  describe("case folding agrees with the client", () => {
+    const cases: { rules: WordfilterRule[]; content: string }[] = [
+      // KELVIN SIGN folds to k. toLowerCase() agreed, a plain `i` regex did not: rejected, unfixable.
+      { rules: [{ src: "kat", dst: "dog" }], content: "a \u212Aat sat" },
+      // LATIN CAPITAL I WITH DOT has no simple folding. toLowerCase() made it "i" + U+0307 and rejected it,
+      // while no client regex could replace it.
+      { rules: [{ src: "i", dst: "1" }], content: "\u0130stanbul" },
+      // LONG S folds to s.
+      { rules: [{ src: "spam", dst: "ham" }], content: "\u017Fpam" },
+      { rules: [{ src: "\u03C3", dst: "s" }], content: "\u03A3\u03C3\u03C2" }
+    ];
+
+    for (const { rules, content } of cases) {
+      it(`accepts the client's output for ${JSON.stringify(content)} under ${JSON.stringify(rules)}`, async () => {
+        expect(await runWithRules({ content: applyWordfilters(content, rules) }, rules)).toEqual({ success: true });
+      });
+    }
+
+    it("rejects the Kelvin sign spelling of a filtered word", async () => {
+      expect(await runWithRules({ content: "\u212Aat" }, [{ src: "kat", dst: "dog" }])).toEqual({
+        success: false,
+        error: DEFAULT_ERROR
+      });
+    });
+
+    it("accepts a dotted capital I that does not fold to i", async () => {
+      expect(await runWithRules({ content: "\u0130stanbul" }, [{ src: "i", dst: "1" }])).toEqual({ success: true });
+    });
+  });
+
   it("matches a filtered word inside a larger word", async () => {
     const result = await runWithRules({ content: "cloudflare" });
     expect(result).toEqual({ success: false, error: DEFAULT_ERROR });
@@ -687,6 +719,29 @@ describe("validateChallengeSettings", () => {
     );
   });
 
+  it("compares src and dst under Unicode simple case folding", () => {
+    // KELVIN SIGN folds to k.
+    expectRejected(
+      buildSettings({ wordfilters: JSON.stringify([{ src: "k", dst: "\u212A" }]) }),
+      /replaces nothing/
+    );
+    expectRejected(
+      buildSettings({
+        wordfilters: JSON.stringify([
+          { src: "k", dst: "x" },
+          { src: "\u212A", dst: "y" }
+        ])
+      }),
+      /is already the src of rule 0/
+    );
+    expectRejected(
+      buildSettings({ wordfilters: JSON.stringify([{ src: "k", dst: "o\u212A" }]) }),
+      /contains rule 0's src/
+    );
+    // "i" + U+0307 is what toLowerCase() makes of U+0130, but under simple folding they differ.
+    expectValid(buildSettings({ wordfilters: JSON.stringify([{ src: "i", dst: "\u0130" }]) }));
+  });
+
   it("rejects a dst containing its own src, the rule that keeps the client loop terminating", () => {
     expectRejected(
       buildSettings({ wordfilters: JSON.stringify([{ src: "lol", dst: "lolol" }]) }),
@@ -713,13 +768,74 @@ describe("validateChallengeSettings", () => {
     );
   });
 
-  it("rejects more than 64 rules", () => {
-    const rules = Array.from({ length: 65 }, (_, index) => ({
-      src: `src${index}`,
-      dst: `replacement${index}`
-    }));
-    expectRejected(buildSettings({ wordfilters: JSON.stringify(rules) }), /the maximum is 64/);
-    expectValid(buildSettings({ wordfilters: JSON.stringify(rules.slice(0, 64)) }));
+  const manyRules = (count: number, prefix = "src") =>
+    Array.from({ length: count }, (_, index) => ({ src: `${prefix}${index}`, dst: `replacement${index}` }));
+
+  it("rejects more than 256 rules in one challenge", () => {
+    expectRejected(buildSettings({ wordfilters: JSON.stringify(manyRules(257)) }), /the maximum is 256/);
+    expectValid(buildSettings({ wordfilters: JSON.stringify(manyRules(256)) }));
+  });
+
+  // Clients merge every wordfilter challenge's rules, so the limit is on the community's total.
+  it("rejects more than 256 rules across the community's wordfilter challenges", () => {
+    const own = buildSettings({ wordfilters: JSON.stringify(manyRules(200, "a")) });
+    const validate = (others: CommunityChallengeSetting[]) =>
+      validateChallengeSettings({
+        challengeSettings: own,
+        community: { settings: { challenges: [own, ...others] } }
+      });
+
+    expect(() => validate([buildSettings({ wordfilters: JSON.stringify(manyRules(57, "b")) })])).toThrow(
+      /publish 257 wordfilter\/v1\/rules in total, the maximum is 256/
+    );
+    expect(() => validate([buildSettings({ wordfilters: JSON.stringify(manyRules(56, "b")) })])).not.toThrow();
+    // Challenges without the rules key, and another challenge's unparseable rules, count as none.
+    expect(() =>
+      validate([
+        { name: "captcha", options: {} } as CommunityChallengeSetting,
+        buildSettings({ wordfilters: "not json" })
+      ])
+    ).not.toThrow();
+  });
+
+  // Clients merge every wordfilter challenge's rules, so a loop across challenges is a loop.
+  it("rejects a dst containing another wordfilter challenge's src, in either direction", () => {
+    const own = buildSettings({ wordfilters: JSON.stringify([{ src: "x", dst: "y" }]) });
+    const validate = (other: WordfilterRule[]) =>
+      validateChallengeSettings({
+        challengeSettings: own,
+        challengeIndex: 0,
+        community: { settings: { challenges: [own, buildSettings({ wordfilters: JSON.stringify(other) })] } }
+      });
+    expect(() => validate([{ src: "Y", dst: "z" }])).toThrow(/dst 'y' contains src 'Y' across this challenge and challenge 1/);
+    expect(() => validate([{ src: "z", dst: "oxo" }])).toThrow(/dst 'oxo' contains src 'x'/);
+    expect(() => validate([{ src: "z", dst: "w" }])).not.toThrow();
+  });
+
+  // Clients merge rules per field, so challenges on disjoint fields never meet (review on #16).
+  it("allows a dst containing another challenge's src when the two cover no field in common", () => {
+    const names = buildSettings({
+      wordfilters: JSON.stringify([{ src: "admin", dst: "user" }]),
+      fieldNames: JSON.stringify(["comment.author.displayName"]),
+      publicOptions: [WORDFILTER_V1_RULES_OPTION, WORDFILTER_V1_FIELD_NAMES_OPTION]
+    });
+    const content = buildSettings({
+      wordfilters: JSON.stringify([{ src: "user", dst: "member" }]),
+      fieldNames: JSON.stringify(["comment.content"]),
+      publicOptions: [WORDFILTER_V1_RULES_OPTION, WORDFILTER_V1_FIELD_NAMES_OPTION]
+    });
+    const community = { settings: { challenges: [names, content] } };
+    expect(() => validateChallengeSettings({ challengeSettings: names, challengeIndex: 0, community })).not.toThrow();
+    expect(() => validateChallengeSettings({ challengeSettings: content, challengeIndex: 1, community })).not.toThrow();
+    // Sharing a field (here, through the defaults) brings the check back.
+    const defaults = buildSettings({ wordfilters: JSON.stringify([{ src: "user", dst: "member" }]) });
+    expect(() =>
+      validateChallengeSettings({
+        challengeSettings: names,
+        challengeIndex: 0,
+        community: { settings: { challenges: [names, defaults] } }
+      })
+    ).toThrow(/dst 'user' contains src 'user'/);
   });
 
   it("rejects a src or dst longer than 128 characters", () => {

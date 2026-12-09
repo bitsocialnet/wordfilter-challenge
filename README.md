@@ -62,12 +62,17 @@ This is the section that matters if you are building a frontend that publishes t
 
 Collect the rules from every challenge on the community that publishes `wordfilter/v1/rules`, in challenge order. A community may have more than one.
 
+Do this when the author publishes, not when the community loads. Readers never need the rules, and a hostile community record then costs only the people posting to it.
+
 ```js
-const isRule = (rule) => typeof rule?.src === "string" && typeof rule?.dst === "string";
+const isRule = (rule) => typeof rule?.src === "string" && rule.src !== "" && typeof rule?.dst === "string";
 const isFieldName = (name) => typeof name === "string";
 
+// The most rules a community may publish across all its wordfilter/v1 challenges together.
+const MAX_RULES = 256;
+
 function getWordfilterConfigs(community) {
-    return (community.challenges ?? [])
+    const configs = (community.challenges ?? [])
         .filter((challenge) => challenge.publicOptions?.["wordfilter/v1/rules"])
         .map((challenge) => {
             try {
@@ -95,6 +100,10 @@ function getWordfilterConfigs(community) {
             }
         })
         .filter(Boolean);
+    // Over the limit, the whole configuration is malformed: skip all of it. The community then rejects the
+    // publication with its error, which is right, because that board is misconfigured.
+    const total = configs.reduce((sum, { rules }) => sum + rules.length, 0);
+    return total > MAX_RULES ? [] : configs;
 }
 ```
 
@@ -111,15 +120,35 @@ Loop until the output is stable:
 ```js
 const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+// "giu", not "gi": case-insensitive means Unicode simple case folding, the same comparison the community
+// uses. Under plain "gi" the Kelvin sign is not a k, the community says it is, and the post can never pass.
 // The `() => dst` replacer, not a plain `dst`: `String.replace` reads `$&` and friends out of a string
 // replacement, and rules are literal on both sides.
-const applyOnce = (text, rules) =>
-    rules.reduce((acc, { src, dst }) => acc.replace(new RegExp(escapeRegExp(src), "gi"), () => dst), text);
+const applyOnce = (text, compiled, maxLength, budget) =>
+    compiled.reduce((acc, { pattern, dst }) => {
+        let length = acc.length;
+        return acc.replace(pattern, (match) => {
+            length += dst.length - match.length;
+            if (length > maxLength) throw new Error("wordfilter output exceeded the maximum length");
+            if (--budget.replacementsLeft < 0) throw new Error("wordfilter rules made too many replacements");
+            return dst;
+        });
+    }, text);
 
-export function applyWordfilters(text, rules, maxPasses = 8) {
+export function applyWordfilters(
+    text,
+    rules,
+    maxPasses = 32,
+    // BSIP-4 caps a pubsub message at 80,000 bytes, and .length never exceeds a text's UTF-8 bytes.
+    maxLength = 80_000,
+    maxReplacements = 250_000
+) {
+    // Compiled once: a global regex used by `replace` starts at 0 every time, so it is safe to reuse.
+    const compiled = rules.map(({ src, dst }) => ({ pattern: new RegExp(escapeRegExp(src), "giu"), dst }));
+    const budget = { replacementsLeft: maxReplacements };
     let out = text;
     for (let pass = 0; pass < maxPasses; pass++) {
-        const next = applyOnce(out, rules);
+        const next = applyOnce(out, compiled, maxLength, budget);
         if (next === out) return out;
         out = next;
     }
@@ -128,6 +157,8 @@ export function applyWordfilters(text, rules, maxPasses = 8) {
 ```
 
 Stable output contains no filtered word by definition, which is exactly what the community checks for.
+
+The limits protect your client from a community whose rules are built to keep it looping or to grow the text on every pass, including challenges whose rules are harmless apart and grow or cycle without end once merged. The 32-pass and 250,000-replacement limits are part of the contract, so every client agrees on which texts can be posted: real rule sets settle in one pass, or two or three when replacements join up, and even rewriting every character of the largest possible post three times is only 240,000 replacements. The replacement limit is what bounds a cycle: 256 one-character rules arranged so each pass rewrites every character 128 times would otherwise cost 32 × 128 × 80,000 replacements, about 15 seconds. The length limit exists for the loop's memory, since a growing rule can multiply the text on every pass long before pkc-js checks the publication's size; any text it stops is too big to send anyway. Measured worst case with all three: about 20 ms of replacing, plus about 65 ms for 256 rules to scan 80,000 characters 32 times. If a limit throws, do not publish; show the author an error.
 
 Copying that function is the expected path: your client sees the challenge through `community.challenges` and has no reason to depend on the package that produced it. If you do already bundle npm packages, the same function is exported as `applyWordfilters` from `@bitsocial/wordfilter-challenge`, with nothing from pkc-js behind it.
 
@@ -205,7 +236,7 @@ const communityEdit = await pkc.createCommunityEdit({
 
 The `wordfilter/v1/fieldNames` entries are dot-notation paths, the same convention `publication-match` uses for `propertyName`, resolved against the challenge request's publication map rather than the publication itself. So the first segment names the publication type, and a path is simply absent, and passes, on a request carrying a different type: `commentEdit.content` never sees a new comment, and `comment.content` never sees an edit.
 
-Two challenges on the same community whose rules undo each other, `foo → bar` in one and `bar → foo` in another, cannot be caught by either challenge's `validateChallengeSettings`, which sees only its own settings. The merged call then either throws `did not stabilise` or settles on text that one of the challenges still rejects, and the community returns that challenge's `error`. Both are the right outcome: no text containing either word can satisfy both challenges, so the board is misconfigured and the owner has to fix it. Handle it the same way as any other rejection, in step 5.
+Two challenges on the same community whose rules undo each other, `foo → bar` in one and `bar → foo` in another, are rejected by this package's `validateChallengeSettings` when both cover the same field, but your client cannot rely on every implementation checking that. The merged call then either throws `did not stabilise` or settles on text that one of the challenges still rejects, and the community returns that challenge's `error`. Both are the right outcome: no text containing either word can satisfy both challenges, so the board is misconfigured and the owner has to fix it. Handle it the same way as any other rejection, in step 5.
 
 ### 4. Show the user what happened
 
@@ -315,13 +346,13 @@ An option has to be public when a client cannot satisfy the challenge without re
 - an empty `src`
 - `src === dst`
 - the same `src` in more than one rule
-- any `dst` containing any `src`
-- more than 64 rules, or a `src` or `dst` longer than 128 characters
+- any `dst` containing any `src`, including a `src` of another challenge on the community that publishes `wordfilter/v1/rules`, since clients merge them
+- more than 256 rules in total across the community's challenges that publish `wordfilter/v1/rules`, whichever implementation they are, since clients merge them; or a `src` or `dst` longer than 128 characters
 - `wordfilter/v1/fieldNames`, when set, unparseable, not an array of non-empty strings, containing a path whose first segment is not a publication type (`comment`, `vote`, `commentEdit`, `commentModeration`, `communityEdit`), or missing from `publicOptions`
 
-The `src === dst`, duplicate `src` and `dst`-contains-`src` checks all compare case-insensitively, because matching is case-insensitive: `{src: "LOL", dst: "lol"}` replaces nothing just as surely as `{src: "lol", dst: "lol"}` does.
+The `src === dst`, duplicate `src` and `dst`-contains-`src` checks all compare under Unicode simple case folding, because matching does: `{src: "LOL", dst: "lol"}` replaces nothing just as surely as `{src: "lol", dst: "lol"}` does.
 
-The `dst` containing `src` rule is what guarantees the client's loop terminates. Without it a rule like `lol` becomes `lolol` produces output that always contains a filtered word, making every post permanently unpublishable.
+The `dst` containing `src` rule is what keeps the client's loop from running forever. Without it a rule like `lol` becomes `lolol` produces output that always contains a filtered word, making every post permanently unpublishable.
 
 ### Logs
 
@@ -362,7 +393,7 @@ Clients written against 0.1.x need the same rename in whatever they copied from 
 ## Matching semantics
 
 - **Literal, never regex.** vichan supports arbitrary PCRE, but only because its config is a server-local file the operator wrote. Here the rules ship inside a signed record that every browser client downloads and executes, so patterns are literal strings.
-- **Case-insensitive**, following vichan's `str_ireplace`. `cloud`, `Cloud`, and `CLOUD` are all replaced. Casing is not preserved: all three become `butt`.
+- **Case-insensitive**, following vichan's `str_ireplace`. `cloud`, `Cloud`, and `CLOUD` are all replaced. Casing is not preserved: all three become `butt`. Case-insensitive means [Unicode simple case folding](https://www.unicode.org/Public/UCD/latest/ucd/CaseFolding.txt) (statuses C and S), on both sides: the `u` and `i` regex flags in JavaScript. It maps each character to exactly one character, so the Kelvin sign `K` matches `k`, while `İ` (U+0130), which only has a full folding, matches nothing but itself. The client and the community must use the same comparison, or some text can never pass ([#14](https://github.com/bitsocialnet/wordfilter-challenge/issues/14)).
 - **Cascading in array order**, and rules from multiple wordfilter challenges compose in challenge order.
 - **Absent fields pass cleanly.** A vote has no `content`, and that is not a failure. (`publication-match` treats a missing property as a failure, which would reject every vote. Do not copy that.)
 

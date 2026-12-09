@@ -7,13 +7,15 @@ import type {
   PublicationWithCommunityAuthorFromDecryptedChallengeRequest
 } from "./types.js";
 import {
+  containsSrc,
   DEFAULT_FIELD_NAMES,
+  equalsFolded,
+  MAX_RULES,
   WORDFILTER_V1_FIELD_NAMES_OPTION,
   WORDFILTER_V1_RULES_OPTION,
   type WordfilterRule
 } from "./apply-wordfilters.js";
 
-const MAX_RULES = 64;
 const MAX_RULE_STRING_LENGTH = 128;
 
 const DEFAULT_ERROR =
@@ -198,9 +200,10 @@ const getChallenge = async ({
       continue;
     }
 
-    const lowerCasedValue = value.toLowerCase();
+    // The same comparison the client's replacement uses (Unicode simple case folding). `toLowerCase()` here
+    // once rejected text no client could fix: it maps the Kelvin sign to `k`, which a plain `i` regex does not.
     for (const [ruleIndex, rule] of rules.entries()) {
-      if (lowerCasedValue.includes(rule.src.toLowerCase())) {
+      if (containsSrc(value, rule.src)) {
         // Every RPC client of the node can read this log, so it names the rule, which is public by
         // requirement, and never the field's value. Arguments rather than a template, because the first
         // argument is a format string and an owner's src may contain a `%`.
@@ -215,10 +218,46 @@ const getChallenge = async ({
 
 // Everything here is a mistake that would otherwise surface as every author being rejected, long after the
 // owner saved the config. Sync and no network, per docs/protocol/challenge-authoring.md.
+// The rules of every challenge on the community carrying `wordfilter/v1/rules`, whichever implementation it
+// is, from the settings pkc-js passes the validator. A client merges all of them into one call, so limits and
+// loop checks have to see the whole community. Another challenge's unparseable rules count as none here; its
+// own validator rejects them. Undefined when called without a community.
+const communityRuleSets = (
+  community: unknown
+): { challengeIndex: number; rules: WordfilterRule[]; fieldNames: string[] }[] | undefined => {
+  const challenges = (community as { settings?: { challenges?: readonly CommunityChallengeSetting[] } } | undefined)
+    ?.settings?.challenges;
+  if (!Array.isArray(challenges)) return undefined;
+  return challenges.flatMap((challenge, challengeIndex) => {
+    const raw = challenge?.options?.[WORDFILTER_V1_RULES_OPTION];
+    if (raw === undefined) return [];
+    let rules: WordfilterRule[];
+    try {
+      rules = parseRules(raw);
+    } catch {
+      return [];
+    }
+    // Unparseable fieldNames: its own validator rejects them; assume the defaults here.
+    let fieldNames: string[];
+    try {
+      fieldNames = parseFieldNames(challenge.options?.[WORDFILTER_V1_FIELD_NAMES_OPTION]);
+    } catch {
+      fieldNames = [...DEFAULT_FIELD_NAMES];
+    }
+    return [{ challengeIndex, rules, fieldNames }];
+  });
+};
+
 const validateChallengeSettings = ({
-  challengeSettings
+  challengeSettings,
+  community,
+  challengeIndex
 }: {
   challengeSettings: CommunityChallengeSetting;
+  /** This challenge's index in the community's challenges, as pkc-js passes it. */
+  challengeIndex?: number;
+  /** What pkc-js passes: the community as the edit would leave it, including every challenge's settings. */
+  community?: unknown;
 }): void => {
   // A client that cannot read the rules cannot satisfy them, so publication is required rather than the
   // owner's call. See "Require publication when clients need to read it" in challenge-authoring.md.
@@ -234,7 +273,15 @@ const validateChallengeSettings = ({
     throw new Error(`${WORDFILTER_V1_RULES_OPTION} has ${rules.length} rules, the maximum is ${MAX_RULES}`);
   }
 
-  const seenSources = new Map<string, number>();
+  // A client merges every wordfilter challenge's rules into one call, so the limit is on the total; a
+  // per-challenge limit alone would be bypassed by adding challenges. Clients skip a community over it.
+  const ruleSets = communityRuleSets(community);
+  const communityRules = ruleSets?.reduce((total, set) => total + set.rules.length, 0);
+  if (communityRules !== undefined && communityRules > MAX_RULES) {
+    throw new Error(
+      `the community's wordfilter challenges publish ${communityRules} ${WORDFILTER_V1_RULES_OPTION} in total, the maximum is ${MAX_RULES}: clients merge them and skip a community over the limit`
+    );
+  }
 
   for (const [index, { src, dst }] of rules.entries()) {
     if (!src) {
@@ -251,31 +298,55 @@ const validateChallengeSettings = ({
       );
     }
 
-    // Matching is case-insensitive, so "AB" and "ab" are the same rule and the same no-op.
-    const lowerCasedSrc = src.toLowerCase();
-    if (lowerCasedSrc === dst.toLowerCase()) {
+    // Matching uses Unicode simple case folding, so "AB" and "ab" are the same rule and the same no-op.
+    if (equalsFolded(src, dst)) {
       throw new Error(`${WORDFILTER_V1_RULES_OPTION}[${index}].src and dst are both '${src}', which replaces nothing`);
     }
 
-    const firstIndex = seenSources.get(lowerCasedSrc);
-    if (firstIndex !== undefined) {
+    // Pairwise rather than a Map keyed on a folded string: JavaScript has no simple-case-folding function,
+    // and the regex comparison is the one that has to agree with the client. At most MAX_RULES squared.
+    const firstIndex = rules.findIndex((other, otherIndex) => otherIndex < index && equalsFolded(other.src, src));
+    if (firstIndex !== -1) {
       throw new Error(
         `${WORDFILTER_V1_RULES_OPTION}[${index}].src ('${src}') is already the src of rule ${firstIndex}: the second rule can never match`
       );
     }
-    seenSources.set(lowerCasedSrc, index);
   }
 
-  // The rule that guarantees the client's replacement loop terminates. Without it a rule like
+  // The rule that keeps the client's replacement loop from running forever. Without it a rule like
   // lol -> lolol produces output that always contains a filtered word, making every post permanently
   // unpublishable. Cross-rule, because rule A's dst is fed to rule B on the next pass.
   for (const [index, { dst }] of rules.entries()) {
-    const lowerCasedDst = dst.toLowerCase();
     for (const [otherIndex, { src }] of rules.entries()) {
-      if (lowerCasedDst.includes(src.toLowerCase())) {
+      if (containsSrc(dst, src)) {
         throw new Error(
           `${WORDFILTER_V1_RULES_OPTION}[${index}].dst ('${dst}') contains rule ${otherIndex}'s src ('${src}'): the replacement would itself be filtered, so no text could ever pass`
         );
+      }
+    }
+  }
+
+  // The same check across challenges: the client merges them, so x -> y in one challenge and y -> x in
+  // another loop as surely as within one. Both directions, because the other challenge may be another
+  // implementation whose validator does not look at ours.
+  // Only challenges that share a field: a client merges rules per field, so rules on disjoint fields never
+  // meet and cannot loop.
+  const ownFieldNames = parseFieldNames(challengeSettings.options?.[WORDFILTER_V1_FIELD_NAMES_OPTION]);
+  for (const { challengeIndex: otherIndex, rules: otherRules, fieldNames: otherFieldNames } of ruleSets ?? []) {
+    if (otherIndex === challengeIndex) continue;
+    if (!otherFieldNames.some((fieldName) => ownFieldNames.includes(fieldName))) continue;
+    for (const own of rules) {
+      for (const other of otherRules) {
+        const [from, into] = containsSrc(own.dst, other.src)
+          ? [own.dst, other.src]
+          : containsSrc(other.dst, own.src)
+            ? [other.dst, own.src]
+            : [];
+        if (from !== undefined) {
+          throw new Error(
+            `dst '${from}' contains src '${into}' across this challenge and challenge ${otherIndex}: clients merge every wordfilter challenge's rules, so the replacement would itself be filtered`
+          );
+        }
       }
     }
   }

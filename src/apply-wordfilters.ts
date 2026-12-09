@@ -21,7 +21,7 @@ export const WORDFILTER_V1_RULES_OPTION = "wordfilter/v1/rules";
 export const WORDFILTER_V1_FIELD_NAMES_OPTION = "wordfilter/v1/fieldNames";
 
 export interface WordfilterRule {
-  /** The literal string to look for. Never a regex, and matched case-insensitively. */
+  /** The literal string to look for. Never a regex, and matched under Unicode simple case folding. */
   src: string;
   /** What to replace it with. May be empty, which deletes the match. */
   dst: string;
@@ -45,15 +45,78 @@ export const DEFAULT_FIELD_NAMES: readonly string[] = [
   "vote.author.displayName"
 ];
 
-export const DEFAULT_MAX_PASSES = 8;
+/**
+ * The most rules a community may publish across all its `wordfilter/v1` challenges together. Part of the
+ * contract: a community MUST NOT publish more, and a client skips a community that does. A total rather than
+ * a per-challenge limit, because a client merges every challenge's rules and a hostile community could
+ * otherwise add challenges without end.
+ */
+export const MAX_RULES = 256;
+
+/**
+ * The most passes a client makes before giving up. Part of the contract, so every client agrees on which
+ * texts can be posted: real rule sets settle in one pass, or two or three when replacements join up, and a
+ * text that has not settled by now is not published.
+ */
+export const MAX_PASSES = 32;
+
+/**
+ * The longest text a replacement may produce, in UTF-16 code units (`.length`). BSIP-4 forbids sending a
+ * pubsub message over 80,000 bytes, and a text's UTF-16 length never exceeds its UTF-8 byte length, so any
+ * text this cap stops could not have been published anyway. The point is the loop's memory, not the publication: within
+ * MAX_PASSES a hostile rule like `a -> <128 chars>` multiplies the length every pass, long before pkc-js sees
+ * the result.
+ */
+export const MAX_OUTPUT_LENGTH = 80_000;
+
+/**
+ * The most replacements a client makes across all passes before giving up. Part of the contract. Passes and
+ * rules alone bound the work too loosely: 256 one-character rules forming a cycle, ordered so each pass
+ * rewrites every character 128 times, cost 32 x 128 x 80,000 replacements, about 15 s. Real text needs at most
+ * a few full rewrites of the largest post (80,000 replacements each), so this is three of those.
+ */
+export const MAX_REPLACEMENTS = 250_000;
 
 export const escapeRegExp = (str: string): string => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-const applyOnce = (text: string, rules: readonly WordfilterRule[]): string =>
-  rules.reduce(
-    (acc, { src, dst }) => acc.replace(new RegExp(escapeRegExp(src), "gi"), () => dst),
-    text
-  );
+// Case-insensitive means Unicode simple case folding, which is what the `u` + `i` flags give. The community
+// check and the client replacement must use the same comparison, or some text can never pass: under plain `i`
+// the client leaves the Kelvin sign alone while `toLowerCase()` turns it into `k` and the community rejects it.
+// Simple folding maps every character to exactly one character, so any language can reproduce it.
+const srcRegExp = (src: string, flags: "giu" | "iu"): RegExp => new RegExp(escapeRegExp(src), flags);
+
+/** Whether `text` contains `src`, compared literally under Unicode simple case folding. */
+export const containsSrc = (text: string, src: string): boolean => srcRegExp(src, "iu").test(text);
+
+/** Whether `a` and `b` are the same string under Unicode simple case folding. */
+export const equalsFolded = (a: string, b: string): boolean =>
+  new RegExp(`^${escapeRegExp(a)}$`, "iu").test(b);
+
+interface CompiledRule {
+  pattern: RegExp;
+  dst: string;
+}
+
+// `String.replace` with a global regex starts at 0 and resets `lastIndex`, so one compiled pattern per rule is
+// safe to reuse across passes, and building it once keeps the fixed cost of a pass down.
+const applyOnce = (
+  text: string,
+  rules: readonly CompiledRule[],
+  maxLength: number,
+  budget: { replacementsLeft: number }
+): string =>
+  rules.reduce((acc, { pattern, dst }) => {
+    // Checked per replacement, not per pass: a single pass of `a -> <128 chars>` multiplies the length by 128.
+    let length = acc.length;
+    // The `() => dst` replacer, not a plain `dst`: `String.replace` reads `$&` and friends out of a string
+    // replacement, and rules are literal on both sides.
+    return acc.replace(pattern, (match) => {
+      length += dst.length - match.length;
+      if (length > maxLength) throw new Error("wordfilter output exceeded the maximum length");
+      if (--budget.replacementsLeft < 0) throw new Error("wordfilter rules made too many replacements");
+      return dst;
+    });
+  }, text);
 
 /**
  * Apply `rules` to `text` until the output stops changing.
@@ -63,11 +126,16 @@ const applyOnce = (text: string, rules: readonly WordfilterRule[]): string =>
  * community still rejects. Stable output contains no filtered word by definition, which is exactly what
  * the community checks for.
  *
- * @throws if the rules never stabilise. `validateChallengeSettings` rejects the rule sets that can cause
- * this within one challenge (no `dst` may contain any `src`), so a single challenge configured through
- * pkc-js 0.0.85+ cannot produce one, but a client should still not spin forever on a hostile record.
+ * @throws if the rules do not stabilise within `maxPasses` ({@link MAX_PASSES}), or a replacement grows the
+ * output past `maxLength` ({@link MAX_OUTPUT_LENGTH}), or they make more than `maxReplacements`
+ * ({@link MAX_REPLACEMENTS}) replacements in total. All three protect the client from a hostile rule set, and
+ * the pass and replacement limits are part of the contract so every client agrees on which texts can be posted. A caller that
+ * catches the throw must not publish the text.
+ * `validateChallengeSettings` rejects the rule sets that loop forever (no `dst` may contain any `src` of a
+ * challenge covering the same field), but a client cannot know which implementation published the rules it is applying.
  *
- * Two challenges on the same community can undo each other, which no per-challenge validator can see.
+ * Two challenges on the same community can undo each other. This package's validator rejects that when both
+ * cover a field, but a client cannot rely on every implementation doing so.
  * The README's client snippet merges the rules of every challenge covering a field into one call so the
  * loop sees the interaction; the result is then either this throw or a fixed point one challenge still
  * rejects, and either way the board is misconfigured.
@@ -75,11 +143,15 @@ const applyOnce = (text: string, rules: readonly WordfilterRule[]): string =>
 export function applyWordfilters(
   text: string,
   rules: readonly WordfilterRule[],
-  maxPasses: number = DEFAULT_MAX_PASSES
+  maxPasses: number = MAX_PASSES,
+  maxLength: number = MAX_OUTPUT_LENGTH,
+  maxReplacements: number = MAX_REPLACEMENTS
 ): string {
+  const compiled = rules.map(({ src, dst }) => ({ pattern: srcRegExp(src, "giu"), dst }));
+  const budget = { replacementsLeft: maxReplacements };
   let out = text;
   for (let pass = 0; pass < maxPasses; pass++) {
-    const next = applyOnce(out, rules);
+    const next = applyOnce(out, compiled, maxLength, budget);
     if (next === out) return out;
     out = next;
   }
