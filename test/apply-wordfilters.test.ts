@@ -218,6 +218,17 @@ describe("applyWordfilters", () => {
     expect(applyWordfilters("a".repeat(MAX_OUTPUT_LENGTH), cascade)).toBe("d".repeat(MAX_OUTPUT_LENGTH));
   });
 
+  // Infinity - 1 is Infinity, so a loop that looked for a change in the remaining budget stopped after a pass
+  // that did replace something.
+  it("keeps looping under a budget too large to count down", () => {
+    const rules: WordfilterRule[] = [
+      { src: "ab", dst: "c" },
+      { src: "x", dst: "b" }
+    ];
+    expect(applyWordfilters("ax", rules, MAX_PASSES, MAX_OUTPUT_LENGTH, Infinity)).toBe("c");
+    expect(applyWordfilters("ax", rules, MAX_PASSES, MAX_OUTPUT_LENGTH, 1e20)).toBe("c");
+  });
+
   // Within MAX_PASSES a growing rule multiplies the length every pass; the cap stops it mid-pass.
   it("throws once a replacement grows the output past MAX_OUTPUT_LENGTH", () => {
     expect(() => applyWordfilters("a".repeat(1000), [{ src: "a", dst: "b".repeat(128) }])).toThrow(

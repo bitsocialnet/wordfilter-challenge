@@ -126,7 +126,8 @@ interface CompiledRule {
 interface LoopState {
   /** The text's UTF-8 length, kept up to date by every replacement rather than recounted per rule. */
   bytes: number;
-  replacementsLeft: number;
+  /** Replacements made so far. Counted up, not down from the budget, which an Infinity budget never leaves. */
+  replacements: number;
 }
 
 // `String.replace` with a global regex starts at 0 and resets `lastIndex`, so one compiled pattern per rule is
@@ -134,7 +135,13 @@ interface LoopState {
 // The text changes only through replacements, so adding each replacement's difference keeps `state.bytes`
 // exact without rescanning the text. That needs well-formed text and rules: a `u` regex never matches half a
 // surrogate pair, so replacing never pairs up two lone surrogates, which would make the count run high.
-const applyOnce = (text: string, rules: readonly CompiledRule[], maxLength: number, state: LoopState): string =>
+const applyOnce = (
+  text: string,
+  rules: readonly CompiledRule[],
+  maxLength: number,
+  maxReplacements: number,
+  state: LoopState
+): string =>
   rules.reduce(
     (acc, { pattern, dst, dstBytes }) =>
       // The `() => dst` replacer, not a plain `dst`: `String.replace` reads `$&` and friends out of a string
@@ -143,7 +150,7 @@ const applyOnce = (text: string, rules: readonly CompiledRule[], maxLength: numb
         // Checked per replacement, not per pass: one pass of `a -> <128 chars>` multiplies the length by 128.
         state.bytes += dstBytes - utf8Length(match);
         if (state.bytes > maxLength) throw new Error("wordfilter output exceeded the maximum length");
-        if (--state.replacementsLeft < 0) throw new Error("wordfilter rules made too many replacements");
+        if (++state.replacements > maxReplacements) throw new Error("wordfilter rules made too many replacements");
         return dst;
       }),
     text
@@ -187,12 +194,12 @@ export function applyWordfilters(
     throw new Error("wordfilter text and rules must be well-formed Unicode");
   }
   const compiled = rules.map(({ src, dst }) => ({ pattern: srcRegExp(src, "giu"), dst, dstBytes: utf8Length(dst) }));
-  const state: LoopState = { bytes: utf8Length(text), replacementsLeft: maxReplacements };
+  const state: LoopState = { bytes: utf8Length(text), replacements: 0 };
   let out = text;
   for (let pass = 0; pass < maxPasses; pass++) {
-    const replacementsLeft = state.replacementsLeft;
-    out = applyOnce(out, compiled, maxLength, state);
-    if (state.replacementsLeft === replacementsLeft) return out;
+    const replacementsBefore = state.replacements;
+    out = applyOnce(out, compiled, maxLength, maxReplacements, state);
+    if (state.replacements === replacementsBefore) return out;
   }
   throw new Error("wordfilter rules did not stabilise");
 }

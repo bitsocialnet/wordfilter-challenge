@@ -149,13 +149,13 @@ const utf8Length = (text) => {
 // replacement, and rules are literal on both sides.
 // state.bytes is kept up to date by each replacement's difference, so the text is never recounted. That is
 // exact because the text and rules are well-formed: a "u" regex never matches half a surrogate pair.
-const applyOnce = (text, compiled, maxLength, state) =>
+const applyOnce = (text, compiled, maxLength, maxReplacements, state) =>
     compiled.reduce(
         (acc, { pattern, dst, dstBytes }) =>
             acc.replace(pattern, (match) => {
                 state.bytes += dstBytes - utf8Length(match);
                 if (state.bytes > maxLength) throw new Error("wordfilter output exceeded the maximum length");
-                if (--state.replacementsLeft < 0) throw new Error("wordfilter rules made too many replacements");
+                if (++state.replacements > maxReplacements) throw new Error("wordfilter rules made too many replacements");
                 return dst;
             }),
         text
@@ -180,12 +180,14 @@ export function applyWordfilters(
         dst,
         dstBytes: utf8Length(dst)
     }));
-    const state = { bytes: utf8Length(text), replacementsLeft: maxReplacements };
+    // Replacements are counted up, not down from the budget: an Infinity budget never goes down, and the loop
+    // has to see whether a pass replaced anything.
+    const state = { bytes: utf8Length(text), replacements: 0 };
     let out = text;
     for (let pass = 0; pass < maxPasses; pass++) {
-        const replacementsLeft = state.replacementsLeft;
-        out = applyOnce(out, compiled, maxLength, state);
-        if (state.replacementsLeft === replacementsLeft) return out;
+        const replacementsBefore = state.replacements;
+        out = applyOnce(out, compiled, maxLength, maxReplacements, state);
+        if (state.replacements === replacementsBefore) return out;
     }
     throw new Error("wordfilter rules did not stabilise");
 }
@@ -428,7 +430,7 @@ Clients written against 0.1.x need the same rename in whatever they copied from 
 ## Matching semantics
 
 - **Literal, never regex.** vichan supports arbitrary PCRE, but only because its config is a server-local file the operator wrote. Here the rules ship inside a signed record that every browser client downloads and executes, so patterns are literal strings.
-- **Case-insensitive**, following vichan's `str_ireplace`. `cloud`, `Cloud`, and `CLOUD` are all replaced. Casing is not preserved: all three become `butt`. Case-insensitive means [Unicode simple case folding](https://www.unicode.org/Public/UCD/latest/ucd/CaseFolding.txt) (statuses C and S), on both sides: the `u` and `i` regex flags in JavaScript. It maps each character to exactly one character, so the Kelvin sign `K` matches `k`, while `İ` (U+0130), which only has a full folding, matches nothing but itself. The client and the community must use the same comparison, or some text can never pass ([#14](https://github.com/bitsocialnet/wordfilter-challenge/issues/14)). The folding table is Unicode 16.0's, which is what Node.js 22 ships; a runtime on another version's data disagrees only on characters whose simple folding differs between the two, and the result is a rejection, not a way around the filter.
+- **Case-insensitive**, following vichan's `str_ireplace`. `cloud`, `Cloud`, and `CLOUD` are all replaced. Casing is not preserved: all three become `butt`. Case-insensitive means [Unicode simple case folding](https://www.unicode.org/Public/UCD/latest/ucd/CaseFolding.txt) (statuses C and S), on both sides: the `u` and `i` regex flags in JavaScript. It maps each character to exactly one character, so the Kelvin sign `K` matches `k`, while `İ` (U+0130), which only has a full folding, matches nothing but itself. The client and the community must use the same comparison, or some text can never pass ([#14](https://github.com/bitsocialnet/wordfilter-challenge/issues/14)). The folding table is the runtime's, which `process.versions.unicode` reports: Node.js 22.0.0 shipped Unicode 15.1 and 22.23 ships 17.0, while BSIP-25 names 16.0. A runtime on another version's data disagrees only on characters whose simple folding differs between the two, and the result is a rejection, not a way around the filter.
 - **Cascading in array order**, and rules from multiple wordfilter challenges compose in challenge order.
 - **Absent fields pass cleanly.** A vote has no `content`, and that is not a failure. (`publication-match` treats a missing property as a failure, which would reject every vote. Do not copy that.)
 
