@@ -66,7 +66,7 @@ Do this when the author publishes, not when the community loads. Readers never n
 
 ```js
 // No lone surrogates: BSIP-4 forbids them in publications, and the loop's byte count relies on it.
-const isWellFormed = (str) => !/\p{Cs}/u.test(str);
+// isWellFormed is declared once, with applyWordfilters in step 2.
 const isRule = (rule) =>
     typeof rule?.src === "string" &&
     rule.src !== "" &&
@@ -169,6 +169,8 @@ export function applyWordfilters(
     maxLength = 80_000,
     maxReplacements = 250_000
 ) {
+    // An absent field passes through: a vote's display name, say, is often not set.
+    if (typeof text !== "string") return text;
     if (!isWellFormed(text) || !rules.every(({ src, dst }) => isWellFormed(src) && isWellFormed(dst))) {
         throw new Error("wordfilter text and rules must be well-formed Unicode");
     }

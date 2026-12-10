@@ -122,6 +122,14 @@ describe("applyWordfilters", () => {
     expect(applyWordfilters("cloud", [])).toBe("cloud");
   });
 
+  // The README's snippets call it on fields a publication may not have, such as a vote's display name.
+  it("passes an absent field through, with or without rules", () => {
+    // @ts-expect-error a JavaScript client passes whatever the field holds
+    expect(applyWordfilters(undefined, [])).toBeUndefined();
+    // @ts-expect-error a JavaScript client passes whatever the field holds
+    expect(applyWordfilters(undefined, rules)).toBeUndefined();
+  });
+
   it("throws when the rules never stabilise", () => {
     // The rule set validateChallengeSettings exists to reject: dst contains src. Matches double every pass,
     // so the length cap stops it before the pass limit.

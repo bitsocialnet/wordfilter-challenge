@@ -180,6 +180,9 @@ export function applyWordfilters(
   maxLength: number = MAX_OUTPUT_LENGTH,
   maxReplacements: number = MAX_REPLACEMENTS
 ): string {
+  // An absent field passes through: clients call this on fields a publication may not have, such as a vote's
+  // display name, and the community lets an absent field pass too.
+  if (typeof text !== "string") return text;
   if (!isWellFormed(text) || !rules.every(({ src, dst }) => isWellFormed(src) && isWellFormed(dst))) {
     throw new Error("wordfilter text and rules must be well-formed Unicode");
   }
