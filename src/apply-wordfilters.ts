@@ -61,10 +61,10 @@ export const MAX_RULES = 256;
 export const MAX_PASSES = 32;
 
 /**
- * The longest text a replacement may produce, in UTF-8 bytes, the unit every BSIP measures lengths in. BSIP-4
- * forbids sending a pubsub message over 80,000 bytes, so any text this cap stops could not have been published
- * anyway. The point is the loop's memory, not the publication: within MAX_PASSES a hostile rule like
- * `a -> <128 chars>` multiplies the length every pass, long before pkc-js sees the result.
+ * The longest text a replacement may produce, in UTF-8 bytes, the unit every BSIP measures lengths in: BSIP-4's
+ * limit on a whole pubsub message. The point is the loop's memory, not the publication: within MAX_PASSES a
+ * hostile rule like `a -> <128 chars>` multiplies the length every pass, long before pkc-js sees the result.
+ * The cost is that a text which grows past it partway through and would have shrunk again cannot be posted.
  */
 export const MAX_OUTPUT_LENGTH = 80_000;
 
@@ -78,10 +78,14 @@ export const MAX_REPLACEMENTS = 250_000;
 
 export const escapeRegExp = (str: string): string => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-// Case-insensitive means Unicode simple case folding, which is what the `u` + `i` flags give. The community
-// check and the client replacement must use the same comparison, or some text can never pass: under plain `i`
-// the client leaves the Kelvin sign alone while `toLowerCase()` turns it into `k` and the community rejects it.
-// Simple folding maps every character to exactly one character, so any language can reproduce it.
+/**
+ * Whether `text` is well-formed Unicode: no lone surrogate. `/\p{Cs}/u` matches only an unpaired surrogate,
+ * because a paired one is read as the code point it encodes. `String.prototype.isWellFormed` says the same, but
+ * is newer than this regex in browsers. Part of the contract: a rule set with an ill-formed `src` or `dst` is
+ * malformed, and the loop refuses ill-formed text, which BSIP-4 forbids in a publication anyway.
+ */
+export const isWellFormed = (text: string): boolean => !/\p{Cs}/u.test(text);
+
 /**
  * The UTF-8 byte length of `text`, as `Buffer.byteLength(text, "utf8")` and `TextEncoder` give it, without
  * allocating. A lone surrogate counts 3 bytes, the U+FFFD it is encoded as.
@@ -100,6 +104,10 @@ export const utf8Length = (text: string): number => {
   return bytes;
 };
 
+// Case-insensitive means Unicode simple case folding, which is what the `u` + `i` flags give. The community
+// check and the client replacement must use the same comparison, or some text can never pass: under plain `i`
+// the client leaves the Kelvin sign alone while `toLowerCase()` turns it into `k` and the community rejects it.
+// Simple folding maps every character to exactly one character, so any language can reproduce it.
 const srcRegExp = (src: string, flags: "giu" | "iu"): RegExp => new RegExp(escapeRegExp(src), flags);
 
 /** Whether `text` contains `src`, compared literally under Unicode simple case folding. */
@@ -124,8 +132,8 @@ interface LoopState {
 // `String.replace` with a global regex starts at 0 and resets `lastIndex`, so one compiled pattern per rule is
 // safe to reuse across passes, and building it once keeps the fixed cost of a pass down.
 // The text changes only through replacements, so adding each replacement's difference keeps `state.bytes`
-// exact without rescanning the text. (Only an ill-formed text can drift: deleting what sits between two lone
-// surrogates pairs them up, and the count then runs high. BSIP-4 rejects such text anyway.)
+// exact without rescanning the text. That needs well-formed text and rules: a `u` regex never matches half a
+// surrogate pair, so replacing never pairs up two lone surrogates, which would make the count run high.
 const applyOnce = (text: string, rules: readonly CompiledRule[], maxLength: number, state: LoopState): string =>
   rules.reduce(
     (acc, { pattern, dst, dstBytes }) =>
@@ -142,26 +150,28 @@ const applyOnce = (text: string, rules: readonly CompiledRule[], maxLength: numb
   );
 
 /**
- * Apply `rules` to `text` until the output stops changing.
+ * Apply `rules` to `text` until a pass makes no replacement.
  *
  * A single pass is not enough: a replacement can join with the text around it to create a new match,
  * so `[{src: "ab", dst: "c"}, {src: "x", dst: "b"}]` turns `"ax"` into `"ab"` in one pass, which the
- * community still rejects. Stable output contains no filtered word by definition, which is exactly what
- * the community checks for.
+ * community still rejects. A pass in which no rule matched proves no `src` is left, which is exactly what
+ * the community checks for. A pass that leaves the text unchanged does not: `aa -> ab` then `bb -> ab` turn
+ * `aab` into `abb` and back, and `aab` still contains `aa`.
  *
- * @throws if the rules do not stabilise within `maxPasses` ({@link MAX_PASSES}), or a replacement grows the
+ * @throws if `text` or a rule is not well-formed Unicode ({@link isWellFormed}).
+ * @throws if the `maxPasses`th pass ({@link MAX_PASSES}) still replaces something, or a replacement grows the
  * output past `maxLength` UTF-8 bytes ({@link MAX_OUTPUT_LENGTH}), or they make more than `maxReplacements`
  * ({@link MAX_REPLACEMENTS}) replacements in total. All three protect the client from a hostile rule set, and
- * the pass and replacement limits are part of the contract so every client agrees on which texts can be posted. A caller that
+ * all three are part of the contract so every client agrees on which texts can be posted. A caller that
  * catches the throw must not publish the text.
- * `validateChallengeSettings` rejects the rule sets that loop forever (no `dst` may contain any `src` of a
- * challenge covering the same field), but a client cannot know which implementation published the rules it is applying.
+ * `validateChallengeSettings` rejects the rule sets that loop on every text (no `dst` may contain any `src` of
+ * a challenge covering the same field), but a client cannot know which implementation published the rules it
+ * is applying. Rules it accepts can still cycle on some texts, as `aa -> ab`, `bb -> ab` does on `aab`.
  *
  * Two challenges on the same community can undo each other. This package's validator rejects that when both
  * cover a field, but a client cannot rely on every implementation doing so.
  * The README's client snippet merges the rules of every challenge covering a field into one call so the
- * loop sees the interaction; the result is then either this throw or a fixed point one challenge still
- * rejects, and either way the board is misconfigured.
+ * loop sees the interaction, and throws on it: the board is misconfigured.
  */
 export function applyWordfilters(
   text: string,
@@ -170,13 +180,16 @@ export function applyWordfilters(
   maxLength: number = MAX_OUTPUT_LENGTH,
   maxReplacements: number = MAX_REPLACEMENTS
 ): string {
+  if (!isWellFormed(text) || !rules.every(({ src, dst }) => isWellFormed(src) && isWellFormed(dst))) {
+    throw new Error("wordfilter text and rules must be well-formed Unicode");
+  }
   const compiled = rules.map(({ src, dst }) => ({ pattern: srcRegExp(src, "giu"), dst, dstBytes: utf8Length(dst) }));
   const state: LoopState = { bytes: utf8Length(text), replacementsLeft: maxReplacements };
   let out = text;
   for (let pass = 0; pass < maxPasses; pass++) {
-    const next = applyOnce(out, compiled, maxLength, state);
-    if (next === out) return out;
-    out = next;
+    const replacementsLeft = state.replacementsLeft;
+    out = applyOnce(out, compiled, maxLength, state);
+    if (state.replacementsLeft === replacementsLeft) return out;
   }
   throw new Error("wordfilter rules did not stabilise");
 }

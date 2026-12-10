@@ -6,6 +6,7 @@ import {
   MAX_PASSES,
   MAX_REPLACEMENTS,
   escapeRegExp,
+  isWellFormed,
   utf8Length,
   type WordfilterRule
 } from "../src/apply-wordfilters.js";
@@ -69,15 +70,48 @@ describe("applyWordfilters", () => {
     expect(applyWordfilters("baz", [...challengeA, ...challengeB])).toBe("bar");
   });
 
-  it("settles on text one challenge still rejects when two challenges undo each other", () => {
-    // Neither challenge's validateChallengeSettings can see the other, so this cannot be caught at edit
-    // time. A pass that replaces and then undoes the replacement leaves the string unchanged, which the
-    // loop reads as stable, so it returns rather than throws. The community rejects the result and the
-    // owner has a misconfigured board to fix; the README says so.
+  it("throws when two challenges undo each other, rather than return text one of them rejects", () => {
+    // Another implementation's validator may not look across challenges. A pass that replaces and then undoes
+    // the replacement leaves the string unchanged, but it still made replacements, so the loop carries on
+    // until the pass limit instead of returning "foo", which challenge A rejects.
     const challengeA: WordfilterRule[] = [{ src: "foo", dst: "bar" }];
     const challengeB: WordfilterRule[] = [{ src: "bar", dst: "foo" }];
-    expect(applyWordfilters("foo", [...challengeA, ...challengeB])).toBe("foo");
-    expect(applyWordfilters("bar", [...challengeA, ...challengeB])).toBe("foo");
+    expect(() => applyWordfilters("foo", [...challengeA, ...challengeB])).toThrow("wordfilter rules did not stabilise");
+    expect(() => applyWordfilters("bar", [...challengeA, ...challengeB])).toThrow("wordfilter rules did not stabilise");
+  });
+
+  // Review on BSIPs#90: an unchanged pass is not proof that no src is left. These rules pass validation,
+  // since neither dst contains a src, yet one pass turns "aab" into "abb" and back into "aab".
+  it("stops only on a pass with no replacement, so it never returns text containing a src", () => {
+    const rules: WordfilterRule[] = [
+      { src: "aa", dst: "ab" },
+      { src: "bb", dst: "ab" }
+    ];
+    expect(() => applyWordfilters("aab", rules)).toThrow("wordfilter rules did not stabilise");
+    // Texts these rules do settle are unaffected.
+    expect(applyWordfilters("aa", rules)).toBe("ab");
+  });
+
+  it("refuses text or rules that are not well-formed Unicode", () => {
+    expect(() => applyWordfilters("a\uD800", [{ src: "a", dst: "b" }])).toThrow(
+      "wordfilter text and rules must be well-formed Unicode"
+    );
+    expect(() => applyWordfilters("a", [{ src: "\uDC00", dst: "b" }])).toThrow(
+      "wordfilter text and rules must be well-formed Unicode"
+    );
+    // The overcount this prevents: deleting x would join two lone surrogates into one 4-byte code point.
+    expect(() => applyWordfilters("ab", [{ src: "a", dst: "\uD83D" }, { src: "b", dst: "\uDE42" }])).toThrow(
+      "wordfilter text and rules must be well-formed Unicode"
+    );
+    expect(applyWordfilters("a🙂", [{ src: "a", dst: "🙂" }])).toBe("🙂🙂");
+  });
+
+  it("tells a lone surrogate from a pair", () => {
+    expect(isWellFormed("a🙂é一")).toBe(true);
+    expect(isWellFormed("")).toBe(true);
+    for (const text of ["\uD800", "x\uDC00y", "\uDE42\uD83D", "\uD83D\uD83D\uDE42"]) {
+      expect(isWellFormed(text)).toBe(false);
+    }
   });
 
   it("returns the input untouched when no rule matches", () => {

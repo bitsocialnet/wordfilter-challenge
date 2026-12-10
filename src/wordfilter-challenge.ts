@@ -10,13 +10,17 @@ import {
   containsSrc,
   DEFAULT_FIELD_NAMES,
   equalsFolded,
+  isWellFormed,
   MAX_RULES,
+  utf8Length,
   WORDFILTER_V1_FIELD_NAMES_OPTION,
   WORDFILTER_V1_RULES_OPTION,
   type WordfilterRule
 } from "./apply-wordfilters.js";
 
-const MAX_RULE_STRING_LENGTH = 128;
+// In UTF-8 bytes, the unit every BSIP measures lengths in. 384 is what the earlier limit of 128 UTF-16 code
+// units allowed at most, so no rule set valid under it stops validating.
+const MAX_RULE_STRING_BYTES = 384;
 
 const DEFAULT_ERROR =
   "This community replaces certain words. Please repost with the replacements applied.";
@@ -287,15 +291,16 @@ const validateChallengeSettings = ({
     if (!src) {
       throw new Error(`${WORDFILTER_V1_RULES_OPTION}[${index}].src must not be empty`);
     }
-    if (src.length > MAX_RULE_STRING_LENGTH) {
-      throw new Error(
-        `${WORDFILTER_V1_RULES_OPTION}[${index}].src is ${src.length} characters, the maximum is ${MAX_RULE_STRING_LENGTH}`
-      );
-    }
-    if (dst.length > MAX_RULE_STRING_LENGTH) {
-      throw new Error(
-        `${WORDFILTER_V1_RULES_OPTION}[${index}].dst is ${dst.length} characters, the maximum is ${MAX_RULE_STRING_LENGTH}`
-      );
+    // A lone surrogate would make the client's byte count drift, and clients skip such a rule set.
+    for (const [name, value] of [["src", src], ["dst", dst]] as const) {
+      if (!isWellFormed(value)) {
+        throw new Error(`${WORDFILTER_V1_RULES_OPTION}[${index}].${name} is not well-formed Unicode: it has a lone surrogate`);
+      }
+      if (utf8Length(value) > MAX_RULE_STRING_BYTES) {
+        throw new Error(
+          `${WORDFILTER_V1_RULES_OPTION}[${index}].${name} is ${utf8Length(value)} UTF-8 bytes, the maximum is ${MAX_RULE_STRING_BYTES}`
+        );
+      }
     }
 
     // Matching uses Unicode simple case folding, so "AB" and "ab" are the same rule and the same no-op.
