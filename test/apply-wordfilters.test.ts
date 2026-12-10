@@ -6,6 +6,8 @@ import {
   MAX_PASSES,
   MAX_REPLACEMENTS,
   escapeRegExp,
+  isWellFormed,
+  utf8Length,
   type WordfilterRule
 } from "../src/apply-wordfilters.js";
 
@@ -68,15 +70,48 @@ describe("applyWordfilters", () => {
     expect(applyWordfilters("baz", [...challengeA, ...challengeB])).toBe("bar");
   });
 
-  it("settles on text one challenge still rejects when two challenges undo each other", () => {
-    // Neither challenge's validateChallengeSettings can see the other, so this cannot be caught at edit
-    // time. A pass that replaces and then undoes the replacement leaves the string unchanged, which the
-    // loop reads as stable, so it returns rather than throws. The community rejects the result and the
-    // owner has a misconfigured board to fix; the README says so.
+  it("throws when two challenges undo each other, rather than return text one of them rejects", () => {
+    // Another implementation's validator may not look across challenges. A pass that replaces and then undoes
+    // the replacement leaves the string unchanged, but it still made replacements, so the loop carries on
+    // until the pass limit instead of returning "foo", which challenge A rejects.
     const challengeA: WordfilterRule[] = [{ src: "foo", dst: "bar" }];
     const challengeB: WordfilterRule[] = [{ src: "bar", dst: "foo" }];
-    expect(applyWordfilters("foo", [...challengeA, ...challengeB])).toBe("foo");
-    expect(applyWordfilters("bar", [...challengeA, ...challengeB])).toBe("foo");
+    expect(() => applyWordfilters("foo", [...challengeA, ...challengeB])).toThrow("wordfilter rules did not stabilise");
+    expect(() => applyWordfilters("bar", [...challengeA, ...challengeB])).toThrow("wordfilter rules did not stabilise");
+  });
+
+  // Review on BSIPs#90: an unchanged pass is not proof that no src is left. These rules pass validation,
+  // since neither dst contains a src, yet one pass turns "aab" into "abb" and back into "aab".
+  it("stops only on a pass with no replacement, so it never returns text containing a src", () => {
+    const rules: WordfilterRule[] = [
+      { src: "aa", dst: "ab" },
+      { src: "bb", dst: "ab" }
+    ];
+    expect(() => applyWordfilters("aab", rules)).toThrow("wordfilter rules did not stabilise");
+    // Texts these rules do settle are unaffected.
+    expect(applyWordfilters("aa", rules)).toBe("ab");
+  });
+
+  it("refuses text or rules that are not well-formed Unicode", () => {
+    expect(() => applyWordfilters("a\uD800", [{ src: "a", dst: "b" }])).toThrow(
+      "wordfilter text and rules must be well-formed Unicode"
+    );
+    expect(() => applyWordfilters("a", [{ src: "\uDC00", dst: "b" }])).toThrow(
+      "wordfilter text and rules must be well-formed Unicode"
+    );
+    // The overcount this prevents: deleting x would join two lone surrogates into one 4-byte code point.
+    expect(() => applyWordfilters("ab", [{ src: "a", dst: "\uD83D" }, { src: "b", dst: "\uDE42" }])).toThrow(
+      "wordfilter text and rules must be well-formed Unicode"
+    );
+    expect(applyWordfilters("a🙂", [{ src: "a", dst: "🙂" }])).toBe("🙂🙂");
+  });
+
+  it("tells a lone surrogate from a pair", () => {
+    expect(isWellFormed("a🙂é一")).toBe(true);
+    expect(isWellFormed("")).toBe(true);
+    for (const text of ["\uD800", "x\uDC00y", "\uDE42\uD83D", "\uD83D\uD83D\uDE42"]) {
+      expect(isWellFormed(text)).toBe(false);
+    }
   });
 
   it("returns the input untouched when no rule matches", () => {
@@ -85,6 +120,14 @@ describe("applyWordfilters", () => {
 
   it("returns the input untouched when there are no rules", () => {
     expect(applyWordfilters("cloud", [])).toBe("cloud");
+  });
+
+  // The README's snippets call it on fields a publication may not have, such as a vote's display name.
+  it("passes an absent field through, with or without rules", () => {
+    // @ts-expect-error a JavaScript client passes whatever the field holds
+    expect(applyWordfilters(undefined, [])).toBeUndefined();
+    // @ts-expect-error a JavaScript client passes whatever the field holds
+    expect(applyWordfilters(undefined, rules)).toBeUndefined();
   });
 
   it("throws when the rules never stabilise", () => {
@@ -152,7 +195,8 @@ describe("applyWordfilters", () => {
     const cycle: WordfilterRule[] = symbols.map((src, index) => ({ src, dst: symbols[(index + 1) % 256]! }));
     const interleaved = Array.from({ length: 128 }, (_, index) => [cycle[index]!, cycle[index + 128]!]).flat();
     const started = Date.now();
-    expect(() => applyWordfilters(symbols[0]!.repeat(MAX_OUTPUT_LENGTH), interleaved)).toThrow(
+    // Each symbol is 3 UTF-8 bytes, so this is the longest text of them the length limit lets through.
+    expect(() => applyWordfilters(symbols[0]!.repeat(Math.floor(MAX_OUTPUT_LENGTH / 3)), interleaved)).toThrow(
       "wordfilter rules made too many replacements"
     );
     expect(Date.now() - started).toBeLessThan(2_000);
@@ -174,6 +218,17 @@ describe("applyWordfilters", () => {
     expect(applyWordfilters("a".repeat(MAX_OUTPUT_LENGTH), cascade)).toBe("d".repeat(MAX_OUTPUT_LENGTH));
   });
 
+  // Infinity - 1 is Infinity, so a loop that looked for a change in the remaining budget stopped after a pass
+  // that did replace something.
+  it("keeps looping under a budget too large to count down", () => {
+    const rules: WordfilterRule[] = [
+      { src: "ab", dst: "c" },
+      { src: "x", dst: "b" }
+    ];
+    expect(applyWordfilters("ax", rules, MAX_PASSES, MAX_OUTPUT_LENGTH, Infinity)).toBe("c");
+    expect(applyWordfilters("ax", rules, MAX_PASSES, MAX_OUTPUT_LENGTH, 1e20)).toBe("c");
+  });
+
   // Within MAX_PASSES a growing rule multiplies the length every pass; the cap stops it mid-pass.
   it("throws once a replacement grows the output past MAX_OUTPUT_LENGTH", () => {
     expect(() => applyWordfilters("a".repeat(1000), [{ src: "a", dst: "b".repeat(128) }])).toThrow(
@@ -184,6 +239,34 @@ describe("applyWordfilters", () => {
       "wordfilter output exceeded the maximum length"
     );
     expect(applyWordfilters("aa", [{ src: "a", dst: "xxxxxxxx" }], 8, 16)).toBe("x".repeat(16));
+  });
+
+  // The length limit is in UTF-8 bytes, the unit every BSIP measures in, not UTF-16 code units.
+  it("measures the length limit in UTF-8 bytes", () => {
+    // é is 2 bytes, 🙂 is 4 (and 2 UTF-16 units).
+    expect(applyWordfilters("aa", [{ src: "a", dst: "é".repeat(8) }], 8, 32)).toBe("é".repeat(16));
+    expect(() => applyWordfilters("aa", [{ src: "a", dst: "é".repeat(8) }], 8, 31)).toThrow(
+      "wordfilter output exceeded the maximum length"
+    );
+    expect(applyWordfilters("ab", [{ src: "a", dst: "🙂" }], 8, 5)).toBe("🙂b");
+    expect(() => applyWordfilters("ab", [{ src: "a", dst: "🙂" }], 8, 4)).toThrow(
+      "wordfilter output exceeded the maximum length"
+    );
+    // 26,667 three-byte characters are 80,001 bytes, though only 26,667 UTF-16 units.
+    expect(() => applyWordfilters("一".repeat(26_666) + "x", [{ src: "x", dst: "二" }])).toThrow(
+      "wordfilter output exceeded the maximum length"
+    );
+    // Shrinking a multi-byte match is counted too: 3 bytes out, 1 in, so 6 bytes become 4, then 2.
+    expect(applyWordfilters("一一", [{ src: "一", dst: "a" }], 8, 4)).toBe("aa");
+    expect(() => applyWordfilters("一一", [{ src: "一", dst: "a" }], 8, 3)).toThrow(
+      "wordfilter output exceeded the maximum length"
+    );
+  });
+
+  it("counts UTF-8 bytes exactly as Buffer.byteLength does", () => {
+    for (const text of ["", "abc", "é", "一", "🙂", "a🙂é一", "\uD800", "x\uDC00y", "\uD83D\uD83D\uDE42"]) {
+      expect(utf8Length(text)).toBe(Buffer.byteLength(text, "utf8"));
+    }
   });
 
   it("produces output the community accepts, containing no src", () => {

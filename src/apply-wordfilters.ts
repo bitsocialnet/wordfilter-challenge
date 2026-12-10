@@ -61,11 +61,10 @@ export const MAX_RULES = 256;
 export const MAX_PASSES = 32;
 
 /**
- * The longest text a replacement may produce, in UTF-16 code units (`.length`). BSIP-4 forbids sending a
- * pubsub message over 80,000 bytes, and a text's UTF-16 length never exceeds its UTF-8 byte length, so any
- * text this cap stops could not have been published anyway. The point is the loop's memory, not the publication: within
- * MAX_PASSES a hostile rule like `a -> <128 chars>` multiplies the length every pass, long before pkc-js sees
- * the result.
+ * The longest text a replacement may produce, in UTF-8 bytes, the unit every BSIP measures lengths in: BSIP-4's
+ * limit on a whole pubsub message. The point is the loop's memory, not the publication: within MAX_PASSES a
+ * hostile rule like `a -> <128 chars>` multiplies the length every pass, long before pkc-js sees the result.
+ * The cost is that a text which grows past it partway through and would have shrunk again cannot be posted.
  */
 export const MAX_OUTPUT_LENGTH = 80_000;
 
@@ -78,6 +77,32 @@ export const MAX_OUTPUT_LENGTH = 80_000;
 export const MAX_REPLACEMENTS = 250_000;
 
 export const escapeRegExp = (str: string): string => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * Whether `text` is well-formed Unicode: no lone surrogate. `/\p{Cs}/u` matches only an unpaired surrogate,
+ * because a paired one is read as the code point it encodes. `String.prototype.isWellFormed` says the same, but
+ * is newer than this regex in browsers. Part of the contract: a rule set with an ill-formed `src` or `dst` is
+ * malformed, and the loop refuses ill-formed text, which BSIP-4 forbids in a publication anyway.
+ */
+export const isWellFormed = (text: string): boolean => !/\p{Cs}/u.test(text);
+
+/**
+ * The UTF-8 byte length of `text`, as `Buffer.byteLength(text, "utf8")` and `TextEncoder` give it, without
+ * allocating. A lone surrogate counts 3 bytes, the U+FFFD it is encoded as.
+ */
+export const utf8Length = (text: string): number => {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    if (unit < 0x80) bytes += 1;
+    else if (unit < 0x800) bytes += 2;
+    else if (unit >= 0xd800 && unit < 0xdc00 && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+      bytes += 4;
+      i++;
+    } else bytes += 3;
+  }
+  return bytes;
+};
 
 // Case-insensitive means Unicode simple case folding, which is what the `u` + `i` flags give. The community
 // check and the client replacement must use the same comparison, or some text can never pass: under plain `i`
@@ -95,50 +120,65 @@ export const equalsFolded = (a: string, b: string): boolean =>
 interface CompiledRule {
   pattern: RegExp;
   dst: string;
+  dstBytes: number;
+}
+
+interface LoopState {
+  /** The text's UTF-8 length, kept up to date by every replacement rather than recounted per rule. */
+  bytes: number;
+  /** Replacements made so far. Counted up, not down from the budget, which an Infinity budget never leaves. */
+  replacements: number;
 }
 
 // `String.replace` with a global regex starts at 0 and resets `lastIndex`, so one compiled pattern per rule is
 // safe to reuse across passes, and building it once keeps the fixed cost of a pass down.
+// The text changes only through replacements, so adding each replacement's difference keeps `state.bytes`
+// exact without rescanning the text. That needs well-formed text and rules: a `u` regex never matches half a
+// surrogate pair, so replacing never pairs up two lone surrogates, which would make the count run high.
 const applyOnce = (
   text: string,
   rules: readonly CompiledRule[],
   maxLength: number,
-  budget: { replacementsLeft: number }
+  maxReplacements: number,
+  state: LoopState
 ): string =>
-  rules.reduce((acc, { pattern, dst }) => {
-    // Checked per replacement, not per pass: a single pass of `a -> <128 chars>` multiplies the length by 128.
-    let length = acc.length;
-    // The `() => dst` replacer, not a plain `dst`: `String.replace` reads `$&` and friends out of a string
-    // replacement, and rules are literal on both sides.
-    return acc.replace(pattern, (match) => {
-      length += dst.length - match.length;
-      if (length > maxLength) throw new Error("wordfilter output exceeded the maximum length");
-      if (--budget.replacementsLeft < 0) throw new Error("wordfilter rules made too many replacements");
-      return dst;
-    });
-  }, text);
+  rules.reduce(
+    (acc, { pattern, dst, dstBytes }) =>
+      // The `() => dst` replacer, not a plain `dst`: `String.replace` reads `$&` and friends out of a string
+      // replacement, and rules are literal on both sides.
+      acc.replace(pattern, (match) => {
+        // Checked per replacement, not per pass: one pass of `a -> <128 chars>` multiplies the length by 128.
+        state.bytes += dstBytes - utf8Length(match);
+        if (state.bytes > maxLength) throw new Error("wordfilter output exceeded the maximum length");
+        if (++state.replacements > maxReplacements) throw new Error("wordfilter rules made too many replacements");
+        return dst;
+      }),
+    text
+  );
 
 /**
- * Apply `rules` to `text` until the output stops changing.
+ * Apply `rules` to `text` until a pass makes no replacement.
  *
  * A single pass is not enough: a replacement can join with the text around it to create a new match,
  * so `[{src: "ab", dst: "c"}, {src: "x", dst: "b"}]` turns `"ax"` into `"ab"` in one pass, which the
- * community still rejects. Stable output contains no filtered word by definition, which is exactly what
- * the community checks for.
+ * community still rejects. A pass in which no rule matched proves no `src` is left, which is exactly what
+ * the community checks for. A pass that leaves the text unchanged does not: `aa -> ab` then `bb -> ab` turn
+ * `aab` into `abb` and back, and `aab` still contains `aa`.
  *
- * @throws if the rules do not stabilise within `maxPasses` ({@link MAX_PASSES}), or a replacement grows the
- * output past `maxLength` ({@link MAX_OUTPUT_LENGTH}), or they make more than `maxReplacements`
+ * @throws if `text` or a rule is not well-formed Unicode ({@link isWellFormed}).
+ * @throws if the `maxPasses`th pass ({@link MAX_PASSES}) still replaces something, or a replacement grows the
+ * output past `maxLength` UTF-8 bytes ({@link MAX_OUTPUT_LENGTH}), or they make more than `maxReplacements`
  * ({@link MAX_REPLACEMENTS}) replacements in total. All three protect the client from a hostile rule set, and
- * the pass and replacement limits are part of the contract so every client agrees on which texts can be posted. A caller that
+ * all three are part of the contract so every client agrees on which texts can be posted. A caller that
  * catches the throw must not publish the text.
- * `validateChallengeSettings` rejects the rule sets that loop forever (no `dst` may contain any `src` of a
- * challenge covering the same field), but a client cannot know which implementation published the rules it is applying.
+ * `validateChallengeSettings` rejects the rule sets that loop on every text (no `dst` may contain any `src` of
+ * a challenge covering the same field), but a client cannot know which implementation published the rules it
+ * is applying. Rules it accepts can still cycle on some texts, as `aa -> ab`, `bb -> ab` does on `aab`.
  *
  * Two challenges on the same community can undo each other. This package's validator rejects that when both
  * cover a field, but a client cannot rely on every implementation doing so.
  * The README's client snippet merges the rules of every challenge covering a field into one call so the
- * loop sees the interaction; the result is then either this throw or a fixed point one challenge still
- * rejects, and either way the board is misconfigured.
+ * loop sees the interaction, and throws on it: the board is misconfigured.
  */
 export function applyWordfilters(
   text: string,
@@ -147,13 +187,19 @@ export function applyWordfilters(
   maxLength: number = MAX_OUTPUT_LENGTH,
   maxReplacements: number = MAX_REPLACEMENTS
 ): string {
-  const compiled = rules.map(({ src, dst }) => ({ pattern: srcRegExp(src, "giu"), dst }));
-  const budget = { replacementsLeft: maxReplacements };
+  // An absent field passes through: clients call this on fields a publication may not have, such as a vote's
+  // display name, and the community lets an absent field pass too.
+  if (typeof text !== "string") return text;
+  if (!isWellFormed(text) || !rules.every(({ src, dst }) => isWellFormed(src) && isWellFormed(dst))) {
+    throw new Error("wordfilter text and rules must be well-formed Unicode");
+  }
+  const compiled = rules.map(({ src, dst }) => ({ pattern: srcRegExp(src, "giu"), dst, dstBytes: utf8Length(dst) }));
+  const state: LoopState = { bytes: utf8Length(text), replacements: 0 };
   let out = text;
   for (let pass = 0; pass < maxPasses; pass++) {
-    const next = applyOnce(out, compiled, maxLength, budget);
-    if (next === out) return out;
-    out = next;
+    const replacementsBefore = state.replacements;
+    out = applyOnce(out, compiled, maxLength, maxReplacements, state);
+    if (state.replacements === replacementsBefore) return out;
   }
   throw new Error("wordfilter rules did not stabilise");
 }

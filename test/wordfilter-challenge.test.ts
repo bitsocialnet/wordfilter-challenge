@@ -838,18 +838,29 @@ describe("validateChallengeSettings", () => {
     ).toThrow(/dst 'user' contains src 'user'/);
   });
 
-  it("rejects a src or dst longer than 128 characters", () => {
-    const long = "a".repeat(129);
+  it("rejects a src or dst longer than 384 UTF-8 bytes", () => {
     expectRejected(
-      buildSettings({ wordfilters: JSON.stringify([{ src: long, dst: "x" }]) }),
-      /\.src is 129 characters, the maximum is 128/
+      buildSettings({ wordfilters: JSON.stringify([{ src: "a".repeat(385), dst: "x" }]) }),
+      /\.src is 385 UTF-8 bytes, the maximum is 384/
+    );
+    // 129 three-byte characters are 387 bytes.
+    expectRejected(
+      buildSettings({ wordfilters: JSON.stringify([{ src: "x", dst: "一".repeat(129) }]) }),
+      /\.dst is 387 UTF-8 bytes, the maximum is 384/
+    );
+    expectValid(buildSettings({ wordfilters: JSON.stringify([{ src: "a".repeat(384), dst: "x" }]) }));
+    // The most the earlier limit of 128 UTF-16 code units allowed still passes.
+    expectValid(buildSettings({ wordfilters: JSON.stringify([{ src: "一".repeat(128), dst: "🙂".repeat(64) }]) }));
+  });
+
+  it("rejects a src or dst that is not well-formed Unicode", () => {
+    expectRejected(
+      buildSettings({ wordfilters: JSON.stringify([{ src: "a\uD800", dst: "x" }]) }),
+      /\.src is not well-formed Unicode/
     );
     expectRejected(
-      buildSettings({ wordfilters: JSON.stringify([{ src: "x", dst: "b".repeat(129) }]) }),
-      /\.dst is 129 characters, the maximum is 128/
-    );
-    expectValid(
-      buildSettings({ wordfilters: JSON.stringify([{ src: "a".repeat(128), dst: "x" }]) })
+      buildSettings({ wordfilters: JSON.stringify([{ src: "x", dst: "\uDE42" }]) }),
+      /\.dst is not well-formed Unicode/
     );
   });
 
