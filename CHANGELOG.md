@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.5.1](https://github.com/bitsocialnet/wordfilter-challenge/compare/v0.5.0...v0.5.1) (2026-12-10)
+
+### Bug Fixes
+
+* stop only on a pass with no replacement, measure length in UTF-8 bytes, require well-formed Unicode ([#17](https://github.com/bitsocialnet/wordfilter-challenge/issues/17)) ([75f372d](https://github.com/bitsocialnet/wordfilter-challenge/commit/75f372dfe825064b0197d80fe82876a1f12d7202))
+
 ## [0.5.0](https://github.com/bitsocialnet/wordfilter-challenge/compare/v0.4.0...v0.5.0) (2026-12-09)
 
 ### ⚠ BREAKING CHANGES
