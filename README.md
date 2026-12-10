@@ -352,7 +352,7 @@ An option has to be public when a client cannot satisfy the challenge without re
 
 The `src === dst`, duplicate `src` and `dst`-contains-`src` checks all compare under Unicode simple case folding, because matching does: `{src: "LOL", dst: "lol"}` replaces nothing just as surely as `{src: "lol", dst: "lol"}` does.
 
-The `dst` containing `src` rule is what keeps the client's loop from running forever. Without it a rule like `lol` becomes `lolol` produces output that always contains a filtered word, making every post permanently unpublishable.
+The `dst` containing `src` rule rejects rules that can never settle: with `lol` becoming `lolol`, every replacement puts `lol` back, so no post containing the word could ever pass. It does not make every text settle. Replacements can still join up with the text around them and cycle: with `aa → ab` and `bb → ab`, a pass turns `aab` into `abb` and back again. Neither `dst` contains a `src`, so both rules validate. On such a text the client's loop runs into the 32-pass limit and throws, and the author cannot post it until the owner fixes the rules. Because the loop stops only on a pass with no replacement, it never hands the author text that the community would reject. This validator does not try to find every rule set that cycles on some text ([#6](https://github.com/bitsocialnet/wordfilter-challenge/issues/6)).
 
 ### Logs
 
