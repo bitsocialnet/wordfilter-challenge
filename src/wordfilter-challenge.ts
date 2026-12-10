@@ -318,9 +318,10 @@ const validateChallengeSettings = ({
     }
   }
 
-  // The rule that keeps the client's replacement loop from running forever. Without it a rule like
-  // lol -> lolol produces output that always contains a filtered word, making every post permanently
-  // unpublishable. Cross-rule, because rule A's dst is fed to rule B on the next pass.
+  // Rejects rules that can never settle: lol -> lolol puts lol back with every replacement, so no post
+  // containing the word could ever pass. Cross-rule, because rule A's dst is fed to rule B on the next pass.
+  // It does not make every text settle. Replacements can still join up with the text around them and cycle,
+  // as aa -> ab with bb -> ab does on aab. The client then hits the pass limit and does not publish (#6).
   for (const [index, { dst }] of rules.entries()) {
     for (const [otherIndex, { src }] of rules.entries()) {
       if (containsSrc(dst, src)) {
