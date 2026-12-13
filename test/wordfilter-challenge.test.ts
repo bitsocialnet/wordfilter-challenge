@@ -292,6 +292,16 @@ describe("getChallenge", () => {
       expect(await runWithRules({ content: "clean" })).toEqual({ success: true });
     });
 
+    // BSIP-25: a segment indexes into an array by its decimal form.
+    it("resolves an array element by its decimal index", async () => {
+      const fieldNames = JSON.stringify(["comment.flairs.1.text"]);
+      const flairs = [{ text: "fine" }, { text: "cloud" }];
+      expect(await runWithRules({ content: "clean", flairs }, DEFAULT_RULES, { fieldNames })).toEqual({
+        success: false,
+        error: DEFAULT_ERROR
+      });
+    });
+
     it("passes when a path resolves to a non-string", async () => {
       const fieldNames = JSON.stringify(["comment.author"]);
       expect(
