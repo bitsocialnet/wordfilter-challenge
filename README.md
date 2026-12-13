@@ -2,7 +2,7 @@
 
 A [pkc-js](https://github.com/pkcprotocol/pkc-js) challenge that makes community wordfilters a real rule instead of a cosmetic display filter. It implements the [`wordfilter/v1` contract](#the-wordfilterv1-contract), which is what publishing clients actually code against.
 
-> **Status: implemented.** This README is the spec, and `src/` follows it. Tracked in [pkc-js#281](https://github.com/pkcprotocol/pkc-js/issues/281).
+> **Status: implemented.** The `wordfilter/v1` contract is specified by [BSIP-25](https://github.com/bitsocialnet/BSIPs/blob/master/BSIPS/bsip-25.md), and this package implements it. Where this README and BSIP-25 differ, BSIP-25 is right and the README is a bug. Tracked in [pkc-js#281](https://github.com/pkcprotocol/pkc-js/issues/281).
 
 ## What it does
 
@@ -33,7 +33,7 @@ So the signal a client keys off is an option key that names a **contract** rathe
 | `wordfilter/v1/rules` | yes | JSON array of `{ src, dst }`. Its presence is what identifies the contract |
 | `wordfilter/v1/fieldNames` | no | JSON array of dot-notation paths, each starting with the publication type. Defaults to the list under [Default fields](#default-fields) |
 
-This package is one implementation. Anything that publishes `wordfilter/v1/rules` with the semantics below claims the contract, and a client written against it keeps working with implementations that did not exist when the client was written. Keying on a package name instead, whether through a hardcoded `@bitsocial/wordfilter-challenge` or a generic `wordfilters` option, would enshrine one implementation in every UI and lock out every fork, competitor and in-house variant that behaves identically. See [issue #1](https://github.com/bitsocialnet/wordfilter-challenge/issues/1).
+The normative definition is [BSIP-25](https://github.com/bitsocialnet/BSIPs/blob/master/BSIPS/bsip-25.md); this section and [For UI client developers](#for-ui-client-developers) summarise it for someone writing a client. This package is one implementation. Anything that publishes `wordfilter/v1/rules` with the semantics below claims the contract, and a client written against it keeps working with implementations that did not exist when the client was written. Keying on a package name instead, whether through a hardcoded `@bitsocial/wordfilter-challenge` or a generic `wordfilters` option, would enshrine one implementation in every UI and lock out every fork, competitor and in-house variant that behaves identically. See [issue #1](https://github.com/bitsocialnet/wordfilter-challenge/issues/1).
 
 The namespace covers exactly what a publishing client must read, and nothing else. `error` is not in it, because no client reads `error`: the community returns it in the rejection. An implementation is free to name or shape that option however it likes.
 
@@ -128,7 +128,7 @@ Loop until a pass makes no replacement. Not until the text stops changing: with 
 const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const isWellFormed = (str) => !/\p{Cs}/u.test(str);
 
-// UTF-8 byte length, the unit every BSIP measures lengths in. Same as Buffer.byteLength(text, "utf8").
+// UTF-8 byte length, the unit BSIP-1 uses for size limits. Same as Buffer.byteLength(text, "utf8").
 const utf8Length = (text) => {
     let bytes = 0;
     for (let i = 0; i < text.length; i++) {
@@ -195,7 +195,7 @@ export function applyWordfilters(
 
 A pass in which no rule matched proves that no filtered word is left, which is exactly what the community checks for.
 
-The limits protect your client from a community whose rules are built to keep it looping or to grow the text on every pass, including challenges whose rules are harmless apart and grow or cycle without end once merged. The 32-pass and 250,000-replacement limits are part of the contract, so every client agrees on which texts can be posted: real rule sets settle in one pass, or two or three when replacements join up, and even rewriting every character of the largest possible post three times is only 240,000 replacements. The replacement limit is what bounds a cycle: 256 one-character rules arranged so each pass rewrites every character 128 times would otherwise cost 32 × 128 × 80,000 replacements, about 15 seconds. The length limit is in UTF-8 bytes, the unit every BSIP measures lengths in, and exists for the loop's memory, since a growing rule can multiply the text on every pass long before pkc-js checks the publication's size. The price is that a text which grows past 80,000 bytes partway through and would have shrunk again cannot be posted. Measured worst case with all three: about 20 ms of replacing, plus about 65 ms for 256 rules to scan 80,000 characters 32 times. If a limit throws, do not publish; show the author an error.
+The limits protect your client from a community whose rules are built to keep it looping or to grow the text on every pass, including challenges whose rules are harmless apart and grow or cycle without end once merged. The 32-pass and 250,000-replacement limits are part of the contract, so every client agrees on which texts can be posted: real rule sets settle in one pass, or two or three when replacements join up, and even rewriting every character of the largest possible post three times is only 240,000 replacements. The replacement limit is what bounds a cycle: 256 one-character rules arranged so each pass rewrites every character 128 times would otherwise cost 32 × 128 × 80,000 replacements, about 15 seconds. The length limit is in UTF-8 bytes, the unit BSIP-1 uses for size limits, and exists for the loop's memory, since a growing rule can multiply the text on every pass long before pkc-js checks the publication's size. The price is that a text which grows past 80,000 bytes partway through and would have shrunk again cannot be posted. One measurement with all three at their limits, on Node.js: about 20 ms of replacing, plus about 65 ms for 256 rules to scan 80,000 bytes 32 times. The time depends on the engine and the device, so treat that as an example, not a bound. If a limit throws, do not publish; show the author an error.
 
 Copying that function is the expected path: your client sees the challenge through `community.challenges` and has no reason to depend on the package that produced it. If you do already bundle npm packages, the same function is exported as `applyWordfilters` from `@bitsocial/wordfilter-challenge`, with nothing from pkc-js behind it.
 

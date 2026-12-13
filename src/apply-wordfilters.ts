@@ -61,7 +61,7 @@ export const MAX_RULES = 256;
 export const MAX_PASSES = 32;
 
 /**
- * The longest text a replacement may produce, in UTF-8 bytes, the unit every BSIP measures lengths in: BSIP-4's
+ * The longest text a replacement may produce, in UTF-8 bytes, the unit BSIP-1 uses for size limits: BSIP-4's
  * limit on a whole pubsub message. The point is the loop's memory, not the publication: within MAX_PASSES a
  * hostile rule like `a -> <128 chars>` multiplies the length every pass, long before pkc-js sees the result.
  * The cost is that a text which grows past it partway through and would have shrunk again cannot be posted.

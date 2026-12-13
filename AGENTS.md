@@ -16,7 +16,11 @@ Workflow:
 
 Conventions specific to this challenge:
 
-- `README.md` is the spec. Behaviour changes belong there first.
+- [BSIP-25](https://github.com/bitsocialnet/BSIPs/blob/master/BSIPS/bsip-25.md) is the spec for the `wordfilter/v1` contract: what a client
+  applies, what a community checks, the limits, and the option keys. A change to any of those is a BSIPs
+  pull request first, then the README and `src/`. Where the README and BSIP-25 differ, BSIP-25 is right.
+- `README.md` is the spec for everything outside the contract, such as the `error` option and what
+  `validateChallengeSettings` reports. Behaviour changes there belong in the README first.
 - `src/apply-wordfilters.ts` imports nothing. It runs in a browser, in a publishing client, and its
   behaviour must stay identical to the snippet in the README, which is what most frontends will actually
   copy. They discover the contract through `community.challenges[i].publicOptions` and never install this
