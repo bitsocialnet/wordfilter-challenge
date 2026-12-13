@@ -241,7 +241,7 @@ describe("applyWordfilters", () => {
     expect(applyWordfilters("aa", [{ src: "a", dst: "xxxxxxxx" }], 8, 16)).toBe("x".repeat(16));
   });
 
-  // The length limit is in UTF-8 bytes, the unit every BSIP measures in, not UTF-16 code units.
+  // The length limit is in UTF-8 bytes, the unit BSIP-1 uses for size limits, not UTF-16 code units.
   it("measures the length limit in UTF-8 bytes", () => {
     // é is 2 bytes, 🙂 is 4 (and 2 UTF-16 units).
     expect(applyWordfilters("aa", [{ src: "a", dst: "é".repeat(8) }], 8, 32)).toBe("é".repeat(16));

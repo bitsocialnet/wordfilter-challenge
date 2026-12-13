@@ -18,7 +18,7 @@ import {
   type WordfilterRule
 } from "./apply-wordfilters.js";
 
-// In UTF-8 bytes, the unit every BSIP measures lengths in. 384 is what the earlier limit of 128 UTF-16 code
+// In UTF-8 bytes, the unit BSIP-1 uses for size limits. 384 is what the earlier limit of 128 UTF-16 code
 // units allowed at most, so no rule set valid under it stops validating.
 const MAX_RULE_STRING_BYTES = 384;
 
