@@ -1,5 +1,7 @@
 # Changelog
 
+## [0.5.4](https://github.com/bitsocialnet/wordfilter-challenge/compare/v0.5.3...v0.5.4) (2026-12-19)
+
 ## [0.5.3](https://github.com/bitsocialnet/wordfilter-challenge/compare/v0.5.2...v0.5.3) (2026-12-13)
 
 ## [0.5.2](https://github.com/bitsocialnet/wordfilter-challenge/compare/v0.5.1...v0.5.2) (2026-12-13)
