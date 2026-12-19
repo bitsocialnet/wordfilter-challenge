@@ -451,6 +451,8 @@ Both rewrite server-side at post time and keep no copy of the original.
 
 ## Development
 
+For development with pkc-js 0.0.194, use Node 22.23.5+ on 22.x, 24.22.3+ on 24.x, or 26.15.1+ on 26.x.
+
 ```bash
 npm install
 npm run typecheck
